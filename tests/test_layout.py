@@ -263,6 +263,40 @@ def test_no_part_of_the_pour_is_left_out(made):
     assert bare_area.area < 1.0
 
 
+def test_feedback_beside_the_switch_node(made):
+    b = made[0]
+    fb = b.net(role("conv.main"), "VFB")
+
+    def f(d):
+        sw = next(t for t in d["tracks"] if t["net"] == b.net(role("conv.main"), "SW"))
+        d["tracks"].append({"net": fb, "layer": sw["layer"], "a": sw["a"], "b": sw["b"], "w": 0.2, "locked": False})
+    assert "LR12" not in found(made, lambda d: None) and "LR12" in found(made, f)
+
+
+def usb_view(change=lambda t: None):
+    """The USB board with made-up data tracks over a full ground plane."""
+    b = faults.board("sensor_node")
+    full = [{"net": "GND", "outer": [[0, 0], [60, 0], [60, 40], [0, 40]], "holes": []}]
+    d = {"pads": [], "vias": [], "keepouts": [], "fills": {"F.Cu": full, "B.Cu": copy.deepcopy(full)},
+         "tracks": [{"net": n, "layer": "F.Cu", "a": [5, y], "b": [25, y], "w": 0.2, "locked": False} for n, y in (("USB_DP", 10), ("USB_DN", 11))]}
+    change(d)
+    for c in b.circuit.components:  # pads far apart, enough for the other rules to run
+        for k, n in enumerate({num for (r, num) in b.of_pin if r == c.ref}):
+            d["pads"].append(pad(b.of_pin[c.ref, n], 1 + k % 3, 1) | {"ref": c.ref, "num": n})
+    return {f.rule for f in rules.check(rules.Layout(b, d, 60, 40)) if set(f.nets) & {"USB_DP", "USB_DN"}}
+
+
+def test_usb_over_a_gap_in_the_ground():
+    assert usb_view() == set()
+    assert "LR13" in usb_view(lambda d: d["fills"].update({"B.Cu": []}))
+
+
+def test_overlong_usb_lines():
+    def f(d):
+        d["tracks"] += [{"net": "USB_DP", "layer": "F.Cu", "a": [5, 20 + k], "b": [55, 20 + k], "w": 0.2, "locked": False} for k in range(3)]
+    assert "LR14" in usb_view(f)
+
+
 def test_missing_ground_plane_raises_the_score(made):
     good, bad = view(made), view(made, lambda d: d["fills"].update({"B.Cu": []}))
     assert rules.score(bad, [])["no_ground_mm"] > rules.score(good, [])["no_ground_mm"]

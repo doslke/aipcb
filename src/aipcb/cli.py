@@ -68,14 +68,17 @@ def run_design(path: Path, out: Path | None, board: bool = False) -> int:
     if res.gate_error:
         print(f"FAIL  {res.gate_error}")
     if board and res.ok:
-        from .layout.run import finish, layout, report
+        from .layout.run import finish, improve, layout, report
         made = layout(res.best, folder, log=print)
         for c in sorted(made.candidates, key=lambda c: c.rank()):
             s = c.score
             print(f"{'pass' if c.ok else 'FAIL'}  seed {c.seed:3}  {c.seconds:5.1f}s  "
                   + (f"errors {s['errors']} warnings {s['warnings']} cost {s['cost']} vias {s['vias']}" if s else c.problem[:160]))
+        steps, why = improve(res.best, made)
+        if steps:
+            print(f"tuning: cost {made.best.score['cost_before_tuning']} -> {made.best.score['cost']}, {sum(s.kept for s in steps)} of {len(steps)} changes kept")
         run = finish(res.best, made, folder)
-        report(res.best, made, run, folder)
+        report(res.best, made, run, folder, steps, why)
         for f in made.best.findings if made.best else []:
             print(f"warn  {f.rule} {f.message}")
         if made.gate_error:
@@ -99,6 +102,18 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("make", help="design, then place and route: everything up to production files")
     m.add_argument("spec", type=Path)
     m.add_argument("-o", "--out", type=Path)
+    q = sub.add_parser("ask", help="plain-language request -> board, with a language model")
+    q.add_argument("request", help="the request itself, or @file.txt")
+    q.add_argument("-o", "--out", type=Path)
+    q.add_argument("--limit", type=float, default=5.0, help="most to spend on model calls, CNY (default 5)")
+    q.add_argument("--usd-cny", type=float, default=6.7)
+    q.add_argument("--stop-after", choices=["plan", "schematic", "board"], default="board")
+    q.add_argument("--no-review", action="store_true")
+    q.add_argument("--no-model-tuning", action="store_true")
+    q.add_argument("--accept-review", action="store_true", help="export even though the review confirmed a serious fault; recorded in the report")
+    q.add_argument("--main", default="qwen4-max")
+    q.add_argument("--review-model", default="deepseek-v4-pro")
+    q.add_argument("--mode", choices=["auto", "live", "replay"], default="auto")
     s = sub.add_parser("select", help="choose parts within price limits")
     s.add_argument("request", type=Path)
     s.add_argument("-o", "--out", type=Path)
@@ -110,6 +125,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd in ("design", "make"):
             return run_design(a.spec, a.out, board=a.cmd == "make")
+        if a.cmd == "ask":
+            from .ask import run_ask
+            return run_ask(a)
         if a.cmd == "select":
             return 0 if choose(a.request, a.out or Path("runs") / a.request.name.split(".")[0])[1].ok else 1
         circuit, board = load_design(a.design)

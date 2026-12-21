@@ -188,8 +188,27 @@ def layout(at: Attempt, folder: Path, log=lambda s: None, seeds: int = SEEDS, ro
     return LayoutOutcome(tried, good[0] if good else None)
 
 
-def finish(at: Attempt, out: LayoutOutcome, folder: Path) -> Run | None:
-    """Copy the winner next to the schematic, check it again there and export production files."""
+def improve(at: Attempt, out: LayoutOutcome, model=None, rounds: int = 12) -> tuple[list, str]:
+    """Fine-tune the winner in place: first by program, then with a model when one is given."""
+    from . import tune
+    if not out.best:
+        return [], ""
+    b = electrical(at)
+    classes(b)
+    w = tune.open_bench(b, Path(out.best.folder), at.circuit.name, *out.best.size)
+    first = dict(w.state.score)
+    tune.plain(w)
+    why = tune.with_model(w, model, rounds) if model else ""
+    out.best.score = out.best.score | w.state.score | {"cost_before_tuning": first["cost"]}
+    out.best.findings = w.state.findings
+    return w.steps, why
+
+
+def finish(at: Attempt, out: LayoutOutcome, folder: Path, approve=None) -> Run | None:
+    """Copy the winner next to the schematic, check it again there and export production files.
+
+    approve(run) may return reasons not to export; the board is kept, the production files are not made.
+    """
     name = at.circuit.name
     for old in (folder / f"{name}.kicad_pcb", folder / "production"):
         shutil.rmtree(old, ignore_errors=True) if old.is_dir() else old.unlink(missing_ok=True)
@@ -205,6 +224,8 @@ def finish(at: Attempt, out: LayoutOutcome, folder: Path) -> Run | None:
         shutil.copy2(src / f"{name}.kicad_pcb", run.pcb)
         run.built = json.loads((src / "work" / "build.result.json").read_text(encoding="utf-8"))
         run.check_board()
+        if approve and (stop := approve(run)):
+            raise GateFailed("review: " + "; ".join(stop))
         run.export()
     except (GateFailed, kicad.ToolError, ValueError) as e:
         out.gate_error = str(e)
@@ -212,9 +233,9 @@ def finish(at: Attempt, out: LayoutOutcome, folder: Path) -> Run | None:
     return run
 
 
-def report(at: Attempt, out: LayoutOutcome, run: Run | None, folder: Path) -> None:
+def report(at: Attempt, out: LayoutOutcome, run: Run | None, folder: Path, steps=(), why: str = "") -> None:
     data = {"ok": out.ok, "gate_error": out.gate_error, "best": out.best and out.best.seed, "candidates": [asdict(c) | {"ok": c.ok, "folder": ""} for c in out.candidates],
-            "gates": [asdict(g) for g in run.gates] if run else [], "waived": run.waived if run else []}
+            "gates": [asdict(g) for g in run.gates] if run else [], "waived": run.waived if run else [], "tuning": [asdict(s) for s in steps], "tuning_ended": why}
     (folder / "layout.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     md = [f"# {at.circuit.name}: {'board ready' if out.ok else 'NO VALID BOARD'}", ""]
     if out.best:
@@ -229,6 +250,11 @@ def report(at: Attempt, out: LayoutOutcome, run: Run | None, folder: Path) -> No
         why = c.problem.replace("|", "/")[:200] or "; ".join(f"{f.rule} {f.message}" for f in c.findings if f.severity == "error") or ("chosen" if c is out.best else "valid")
         md.append(f"| {c.seed} | {c.size[0]:g} x {c.size[1]:g} | {s.get('errors', '-')} | {s.get('warnings', '-')} | {s.get('cost', '-')} | {s.get('vias', '-')} | {s.get('detour_mm', '-')} | {why} |")
     if out.best:
+        if steps:
+            kept = [s for s in steps if s.kept]
+            md += ["", "## Fine tuning", "", f"Cost {out.best.score.get('cost_before_tuning')} -> {out.best.score['cost']}. "
+                   + ", ".join(f"{src}: {sum(s.kept for s in steps if s.source == src)} of {sum(s.source == src for s in steps)} changes kept" for src in dict.fromkeys(s.source for s in steps)) + (f". {why}" if why else ""), ""]
+            md += [f"- {s.what}: {s.before:g} -> {s.after:g}" for s in kept]
         warn = [f for f in out.best.findings if f.severity == "warn"]
         md += ["", "## Warnings on the chosen board", ""] + ([f"- {f.rule} {f.message}. {f.fix}" for f in warn] or ["None."])
         if out.best.hidden:

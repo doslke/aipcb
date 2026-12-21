@@ -278,6 +278,18 @@ def edit(job):
                 if t.GetNetname() == op["net"] and (not t.IsLocked() or op.get("locked")):
                     board.Delete(t)
             continue
+        if op["op"] == "delete_track":
+            ends = {(pt(*op["a"]).x, pt(*op["a"]).y), (pt(*op["b"]).x, pt(*op["b"]).y)}
+            near = lambda p: any(abs(p.x - x) < 200 and abs(p.y - y) < 200 for x, y in ends)
+            for t in list(board.GetTracks()):
+                if t.GetClass() != "PCB_VIA" and t.GetNetname() == op["net"] and near(t.GetStart()) and near(t.GetEnd()):
+                    board.Delete(t)
+            continue
+        if op["op"] == "move":
+            fp = board.FindFootprintByReference(op["ref"])
+            fp.SetPosition(pt(op["x"], op["y"]))
+            fp.SetOrientationDegrees(op["rot"])
+            continue
         if op["op"] == "spokes":  # turn the thermal spokes of a pad by 45 degrees
             for pad in board.FindFootprintByReference(op["ref"]).Pads():
                 if pad.GetNumber() == op["num"]:

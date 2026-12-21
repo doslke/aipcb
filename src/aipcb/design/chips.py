@@ -38,6 +38,7 @@ class Chip:
     i2c: tuple[str, str] | None = None  # (sda, scl)
     address: dict[str, int] = field(default_factory=dict)  # level of the address pin -> address
     address_pin: str | None = None
+    functions: dict[str, str] = field(default_factory=dict)  # pin -> peripheral functions; empty when any pin will do
     roles: dict[str, str] = field(default_factory=dict)  # pin -> uart_tx / uart_rx / usb_dp / usb_dn / swdio / swclk
     # regulators
     vin: str = ""
@@ -103,12 +104,18 @@ _ALL = [
     Chip("STM32G030F6", "mcu", (("STM32G030F6P6", "ST"), ("STM32G030F6P6TR", "ST")), "MCU_ST_STM32G0:STM32G030F6Px", "Package_SO:TSSOP-20_4.4x6.5mm_P0.65mm",
          "STM32G030 DS12991 rev 3 p39 (100 nF + 4.7 uF), p40 (4.0 V, inputs 4.0 V), p41 (2.0-3.6 V), p44 (8.3 mA), p65 (reset pull-up 25-55 k)",
          abs_max={"VDD": 4.0}, supply={"VDD": (2.0, 3.6)}, io_max=4.0, i_max=0.0083, caps=(Cap("VDD", 100 * N), Cap("VDD", 4.7 * U)),
-         need={"NRST": "not_low"}, pin_cap={"NRST": (30 * N, 330 * N)}, roles={"PA13": "swdio", "PA14/PA15": "swclk", "PA2": "uart_tx", "PA3": "uart_rx"}),
+         need={"NRST": "not_low"}, pin_cap={"NRST": (30 * N, 330 * N)}, roles={"PA13": "swdio", "PA14/PA15": "swclk", "PA2": "uart_tx", "PA3": "uart_rx"},
+         functions={  # tables 12 to 14, p31-36
+             "PB7/PB8": "I2C1_SDA I2C1_SCL USART1_RX", "PB9/PC14": "I2C1_SDA", "PA2": "USART2_TX", "PA3": "USART2_RX", "PA9/PA11": "USART1_TX I2C1_SCL I2C2_SCL",
+             "PA10/PA12": "USART1_RX I2C1_SDA I2C2_SDA", "PA14/PA15": "USART2_TX USART2_RX", "PB3/PB4/PB5/PB6": "USART1_TX I2C1_SCL"}),
     Chip("STM32F103C8", "mcu", (("STM32F103C8T6", "ST"),), "MCU_ST_STM32F1:STM32F103C8Tx", "Package_QFP:LQFP-48_7x7mm_P0.5mm",
          "STM32F103 DS5319 rev 18 p36 (100 nF per VDD, 4.7 uF, VDDA 10 nF + 1 uF), p38 (2.0-3.6 V, VDDA equal to VDD), p41 (50.3 mA)",
          abs_max={"VDD": 4.0, "VDDA": 4.0, "VBAT": 4.0}, supply={"VDD": (2.0, 3.6), "VDDA": (2.0, 3.6), "VBAT": (1.8, 3.6)}, io_max=4.0, i_max=0.0503,
          caps=(Cap("VDD", 100 * N), Cap("VDD", 100 * N), Cap("VDD", 100 * N), Cap("VDD", 4.7 * U), Cap("VDDA", 10 * N), Cap("VDDA", 1 * U)),
-         need={"NRST": "not_low", "BOOT0": "low"}, pin_cap={"NRST": (30 * N, 330 * N)}, roles={"PA13": "swdio", "PA14": "swclk", "PA9": "uart_tx", "PA10": "uart_rx"}),
+         need={"NRST": "not_low", "BOOT0": "low"}, pin_cap={"NRST": (30 * N, 330 * N)}, roles={"PA13": "swdio", "PA14": "swclk", "PA9": "uart_tx", "PA10": "uart_rx"},
+         functions={  # table 5, p28-34
+             "PB6": "I2C1_SCL USART1_TX", "PB7": "I2C1_SDA USART1_RX", "PB8": "I2C1_SCL", "PB9": "I2C1_SDA", "PB10": "I2C2_SCL USART3_TX", "PB11": "I2C2_SDA USART3_RX",
+             "PA2": "USART2_TX", "PA3": "USART2_RX", "PA9": "USART1_TX", "PA10": "USART1_RX"}),
     Chip("ESP32-C3-WROOM-02", "mcu", (("ESP32-C3-WROOM-02-N4", "Espressif"),), "RF_Module:ESP32-C3-WROOM-02", "RF_Module:ESP32-C3-WROOM-02",
          "ESP32-C3-WROOM-02 v1.4 p11 (EN must not float), p12-13 (IO2, IO8, IO9 at reset), p20 (3.0-3.6 V, supply 0.5 A), p21 (345 mA peak), p32 (10 uF, 0.1 uF, EN 10 k + 1 uF). "
          "Average current assumes 20 % transmit and 80 % receive",

@@ -567,6 +567,31 @@ def crossing(b: Board):
     return out
 
 
+@rule("ER25", "processor pins that offer the function they are used for")
+def pin_functions(b: Board):
+    out = []
+    for r, c in b.of_kind("mcu"):
+        if not c.functions:
+            continue
+        by_net = {n: f.split() for p, f in c.functions.items() if (n := b.net(r, p))}
+        here = {b.of_pin[r, q.number] for q in symbols.load(b.circuit.component(r).symbol).pins if (r, q.number) in b.of_pin}
+        for sda, scl in _bus(b):
+            if sda in here or scl in here:
+                a = {f[:4] for f in by_net.get(sda, []) if f.startswith("I2C") and f.endswith("SDA")}
+                z = {f[:4] for f in by_net.get(scl, []) if f.startswith("I2C") and f.endswith("SCL")}
+                if not a & z:
+                    good = sorted({f"{p} ({x})" for p, f in c.functions.items() for x in f.split() if x.startswith("I2C")})
+                    out.append(_err("ER25", [r], [sda, scl], f"{r} cannot run I2C on the pins wired to {sda} and {scl}", f"use a matching pair from {', '.join(good)}"))
+        for (h, pin), role in b.pin_roles.items():
+            n = b.net(h, pin)
+            if n in here:
+                want = "_TX" if role == "uart_rx" else "_RX"  # the far end listens, so we must talk
+                if not any(f.startswith("USART") and f.endswith(want) for f in by_net.get(n, [])):
+                    good = [p for p, f in c.functions.items() if any(x.startswith("USART") and x.endswith(want) for x in f.split())]
+                    out.append(_err("ER25", [r, h], [n], f"{r} cannot {'send' if want == '_TX' else 'receive'} serial data on the pin wired to {n}", f"use one of {', '.join(good)}"))
+    return out
+
+
 # -- connectors and protection --------------------------------------------------------
 @rule("ER30", "USB-C configuration resistors")
 def usb_cc(b: Board):

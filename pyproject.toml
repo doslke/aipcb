@@ -3,7 +3,7 @@ name = "aipcb"
 version = "0.0.1"
 description = "Requirement + price range -> parts, schematic and PCB, gated by deterministic checks"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2.7", "ortools>=9.10", "numpy>=1.26", "shapely>=2.0"]
+dependencies = ["pydantic>=2.7", "ortools>=9.10", "numpy>=1.26", "shapely>=2.0", "openai>=1.60", "pymupdf>=1.24"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]

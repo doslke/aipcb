@@ -150,6 +150,9 @@ FAULTS = [
     Fault("I2C pull-up 470k", S, "ER20", _r(S, "sense.rsda", lambda b, r: tweak(b, r, resistance=470e3))),
     Fault("I2C pull-up 330 ohm", S, "ER20", _r(S, "sense.rsda", lambda b, r: tweak(b, r, resistance=330))),
     Fault("two sensors at one address", D, "ER21", lambda b: move(b, f"{by_role(b, D, 'temp_b.main')}.ADD0", GND)),
+    Fault("I2C on STM32 pins without I2C", D, "ER25", lambda b: (move(b, "U2.PB7", None), move(b, "U2.PB4", "SDA"))),
+    Fault("SDA and SCL on different I2C units", D, "ER25", lambda b: (move(b, "U2.PB7", None), move(b, "U2.PB11", "SDA"))),
+    Fault("serial output on a pin without a transmitter", D, "ER25", lambda b: (move(b, "U2.PA8", "UART_TX"), move(b, "U2.PA9", None))),
     # polarity
     Fault("tantalum reversed", "ams", "ER42", _r("ams", "reg.cout", lambda b, r: swap(b, f"{r}.1", f"{r}.2"))),
     Fault("surge clamp reversed", S, "ER42", _r(S, "usb.tvs", lambda b, r: swap(b, f"{r}.K", f"{r}.A"))),
