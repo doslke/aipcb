@@ -1,0 +1,185 @@
+"""Circuit + board description -> checked KiCad project and production files.
+
+Every gate must pass before the next stage runs. Production files are written
+only when all gates have passed.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import shutil
+import time
+import zipfile
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from . import config, kicad, project, schematic, symbols
+from .board import BoardSpec
+from .circuit import Circuit
+
+# The only checks allowed to be off, with the reason.
+ALLOWED_IGNORED = {
+    "four_way_junction": "drawing style, no electrical effect",
+    "simulation_model_issue": "no SPICE simulation in this flow",
+    "tuning_profile_track_geometries": "no length-tuning profiles defined",
+}
+COPPER = ["F.Cu", "B.Cu"]
+LAYERS = COPPER + ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "Edge.Cuts"]
+
+
+class GateFailed(RuntimeError):
+    pass
+
+
+@dataclass
+class Gate:
+    id: str
+    title: str
+    ok: bool
+    detail: list[str] = field(default_factory=list)
+
+
+class Run:
+    def __init__(self, circuit: Circuit, board: BoardSpec, folder: Path):
+        self.circuit, self.board = circuit, board
+        self.dir = folder.resolve()
+        self.work = self.dir / "work"
+        self.prod = self.dir / "production"
+        self.sch = self.dir / f"{circuit.name}.kicad_sch"
+        self.pcb = self.dir / f"{circuit.name}.kicad_pcb"
+        self.pro = self.dir / f"{circuit.name}.kicad_pro"
+        self.gates: list[Gate] = []
+        self.timing: dict[str, float] = {}
+        self.facts: dict = {}
+
+    # -- gates ---------------------------------------------------------
+    def gate(self, id: str, title: str, problems: list[str]) -> None:
+        self.gates.append(Gate(id, title, not problems, problems))
+        if problems:
+            raise GateFailed(f"{id} {title}: " + "; ".join(problems[:5]))
+
+    @staticmethod
+    def _describe(v: dict) -> str:
+        return f"[{v['severity']}] {v['type']}: {v['description']} ({' / '.join(i['description'] for i in v['items'])})"
+
+    def _nothing_silenced(self, id: str, report: dict) -> None:
+        off = [c["key"] for c in report["ignored_checks"] if c["key"] not in ALLOWED_IGNORED]
+        changed = hashlib.sha256(self.pro.read_bytes()).hexdigest() != self.rules_hash
+        self.gate(id, "no check switched off, rules file untouched",
+                  [f"ignored: {k}" for k in off] + (["project rules changed during the run"] if changed else []))
+
+    # -- stages --------------------------------------------------------
+    def schematic(self) -> None:
+        self.netlist = self.circuit.netlist()
+        schematic.write(self.circuit, self.sch)
+        project.write(self.circuit, self.dir)
+        self.rules_hash = hashlib.sha256(self.pro.read_bytes()).hexdigest()
+        self.check_schematic()
+
+    def check_schematic(self) -> None:
+        back = kicad.netlist(self.sch, self.work / "netlist.xml")
+        diff = [f"{n}: expected {sorted(self.netlist.get(n, []))}, file has {sorted(back.get(n, []))}"
+                for n in sorted(self.netlist.keys() | back.keys()) if self.netlist.get(n) != back.get(n)]
+        self.gate("PR03", "schematic file reads back as the same netlist", diff)
+        rep = kicad.erc(self.sch, self.work / "erc.json")
+        self._nothing_silenced("PR01-ERC", rep)
+        self.gate("ERC", "electrical rules", [self._describe(v) for s in rep["sheets"] for v in s["violations"]])
+
+    def place(self) -> None:
+        refs = {c.ref for c in self.circuit.components}
+        self.gate("PLACE", "every component placed exactly once",
+                  [f"mismatch: {r}" for r in sorted(refs ^ set(self.board.places))])
+        comps = []
+        for c in self.circuit.components:
+            sym = symbols.load(c.symbol)
+            fields = {k: sym.prop(k) for k in ("Datasheet", "Description")} | c.attrs
+            comps.append({"ref": c.ref, "value": c.value, "footprint": c.footprint, "fields": fields,
+                          "uuid": schematic.uid(self.circuit.name, c.ref), **self.board.places[c.ref].model_dump()})
+        kicad.worker("build", {
+            "name": self.circuit.name, "pcb": str(self.pcb), "footprint_dir": str(config.footprint_dir()),
+            "components": comps, "nets": {k: sorted(v) for k, v in self.netlist.items()},
+            "width": self.board.width, "height": self.board.height, "pour_net": self.board.pour_net,
+            "locked_tracks": [t.model_dump() for t in self.board.locked_tracks]}, self.work)
+
+    def route(self) -> None:
+        dsn, ses = self.work / "board.dsn", self.work / "board.ses"
+        kicad.worker("export_dsn", {"pcb": str(self.pcb), "dsn": str(dsn)}, self.work)
+        (self.work / "freerouting.log").write_text(kicad.route(dsn, ses), encoding="utf-8")
+        self.facts = kicad.worker("import_ses", {"pcb": str(self.pcb), "ses": str(ses)}, self.work)
+        want = sum(len(t.points) - 1 for t in self.board.locked_tracks)
+        self.gate("LOCK", "locked critical tracks survived autorouting",
+                  [] if self.facts["locked"] == want else [f"expected {want} segments, found {self.facts['locked']}"])
+
+    def check_board(self) -> None:
+        rep = kicad.drc(self.pcb, self.work / "drc.json")
+        self._nothing_silenced("PR01-DRC", rep)
+        # KiCad decides this, not the router: the router can call a fenced-in ground pad connected.
+        self.gate("ROUTED", "nothing left unconnected", [self._describe(v) for v in rep["unconnected_items"]])
+        self.gate("DRC", "design rules", [self._describe(v) for v in rep["violations"]])
+        self.gate("PR02", "board matches schematic", [self._describe(v) for v in rep["schematic_parity"]])
+
+    def export(self) -> None:
+        cli, tmp, name = config.kicad_cli(), self.work / "production", self.circuit.name
+        shutil.rmtree(tmp, ignore_errors=True)
+        gerb = tmp / "gerber"
+        gerb.mkdir(parents=True)
+        kicad.run([cli, "pcb", "export", "gerbers", "--layers", ",".join(LAYERS), "-o", f"{gerb}/", self.pcb])
+        kicad.run([cli, "pcb", "export", "drill", "--format", "excellon", "--excellon-units", "mm", "-o", f"{gerb}/", self.pcb])
+        kicad.run([cli, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
+                   "-o", tmp / f"{name}-pos.csv", self.pcb])
+        kicad.run([cli, "sch", "export", "bom", "--fields", "Reference,Value,Footprint,${QUANTITY}",
+                   "--labels", "Reference,Value,Footprint,Qty", "--group-by", "Value,Footprint",
+                   "--ref-range-delimiter", "", "-o", tmp / f"{name}-bom.csv", self.sch])
+        problems = []
+        files = {p.name: p for p in gerb.iterdir()}
+        for layer in LAYERS:
+            hit = [p for n, p in files.items() if f"-{layer.replace('.', '_').replace('SilkS', 'Silkscreen')}." in n]
+            if not hit or not hit[0].stat().st_size:
+                problems.append(f"no gerber for {layer}")
+        if not any(n.endswith(".drl") for n in files):
+            problems.append("no drill file")
+        want = {c.ref for c in self.circuit.components}
+        with open(tmp / f"{name}-bom.csv", encoding="utf-8-sig", newline="") as f:
+            bom = [r.strip() for row in csv.DictReader(f) for r in row["Reference"].split(",")]
+        with open(tmp / f"{name}-pos.csv", encoding="utf-8-sig", newline="") as f:
+            pos = [row["Ref"] for row in csv.DictReader(f)]
+        for label, got in (("BOM", bom), ("position file", pos)):
+            if sorted(got) != sorted(want):
+                problems.append(f"{label} lists {sorted(got)}, circuit has {sorted(want)}")
+        self.gate("PR04", "production files complete, references agree", problems)
+        with zipfile.ZipFile(tmp / f"{name}-gerber.zip", "w", zipfile.ZIP_DEFLATED) as z:
+            for n in sorted(files):
+                z.write(files[n], n)
+        shutil.move(tmp, self.prod)
+
+    # -- driver --------------------------------------------------------
+    def execute(self) -> bool:
+        self.work.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(self.prod, ignore_errors=True)  # never leave stale output behind a failed run
+        error = None
+        for stage in (self.schematic, self.place, self.route, self.check_board, self.export):
+            t = time.perf_counter()
+            try:
+                stage()
+            except (GateFailed, ValueError, kicad.ToolError) as e:
+                error = f"{stage.__name__}: {e}"
+            self.timing[stage.__name__] = round(time.perf_counter() - t, 2)
+            if error:
+                break
+        self.report(error)
+        return error is None
+
+    def report(self, error: str | None) -> None:
+        data = {"name": self.circuit.name, "status": "ok" if error is None else "failed", "error": error,
+                "gates": [asdict(g) for g in self.gates], "timing_s": self.timing, "routing": self.facts,
+                "checks_off": ALLOWED_IGNORED}
+        (self.dir / "report.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        lines = [f"# {self.circuit.name}: {'PASS' if error is None else 'FAIL'}", ""]
+        if error:
+            lines += [f"Stopped at **{error}**", "", "No production files were written.", ""]
+        lines += ["| Gate | Check | Result |", "|---|---|---|"]
+        lines += [f"| {g.id} | {g.title} | {'pass' if g.ok else 'FAIL: ' + '<br>'.join(g.detail)} |" for g in self.gates]
+        lines += ["", "Checks that stay off: " + "; ".join(f"`{k}` ({v})" for k, v in ALLOWED_IGNORED.items()) + ".", "",
+                  "Passing these checks does not prove the board works. Have the first board reviewed and bench-tested.", ""]
+        (self.dir / "report.md").write_text("\n".join(lines), encoding="utf-8")
