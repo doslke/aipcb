@@ -19,8 +19,11 @@ class ToolError(RuntimeError):
 def run(cmd: list, timeout: int = 120, cwd: Path | None = None) -> str:
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
     env["PYTHONUTF8"] = "1"
-    p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout, cwd=cwd, env=env,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    try:
+        p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout, cwd=cwd, env=env,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired:
+        raise ToolError(f"{Path(str(cmd[0])).name} did not finish within {timeout} s") from None
     out = (p.stdout + b"\n" + p.stderr).decode("utf-8", "replace").strip()
     if p.returncode:
         raise ToolError(f"{Path(str(cmd[0])).name} exited {p.returncode}: {out[-2000:]}")
@@ -58,12 +61,13 @@ def worker(action: str, job: dict, folder: Path) -> dict:
     return json.loads(res_file.read_text(encoding="utf-8"))
 
 
-def route(dsn: Path, ses: Path, passes: int = 30, timeout: int = 300) -> str:
+def route(dsn: Path, ses: Path, passes: int = 30, timeout: int = 90, threads: int = 2) -> str:
     ses.unlink(missing_ok=True)
     # Bare file names: Freerouting cannot open paths with non-ASCII characters.
     if ses.parent != dsn.parent:
         raise ValueError("DSN and SES must share a folder")
-    log = run([config.freerouting(), "-de", dsn.name, "-do", ses.name, "-mp", passes, "-l", "en"],
+    log = run([config.freerouting(), "-de", dsn.name, "-do", ses.name, "-l", "en", f"--router.autorouter.max_passes={passes}",
+               f"--router.max_threads={threads}", "--router.automatic_neckdown=false"],
               timeout=timeout, cwd=dsn.parent)
     if not ses.exists():
         raise ToolError(f"Freerouting wrote no session file: {log[-2000:]}")

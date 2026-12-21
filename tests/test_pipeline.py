@@ -111,14 +111,17 @@ def test_board_that_disagrees_with_schematic_is_caught(damaged):
         damaged.check_board()
 
 
-def test_fenced_in_ground_pad_is_caught(tmp_path):
-    """Without the locked VBUS link the router isolates a ground pad yet reports success."""
+def test_ground_pad_fenced_in_by_a_supply_is_wired(tmp_path):
+    """The router once took the pour as already connected and left this pad on an island.
+
+    Ground is now routed before the pour is added, so the same layout has to come out connected.
+    """
     run = fresh(tmp_path)
     run.board.locked_tracks = []
     run.board.places["R1"].y, run.board.places["R2"].y = 11.3, 13.7
-    assert not run.execute()
-    assert run.gates[-1].id in ("ROUTED", "DRC") and not run.gates[-1].ok
-    assert not run.prod.exists()
+    ok = run.execute()
+    assert next(g for g in run.gates if g.id == "ROUTED").ok
+    assert ok or run.gates[-1].id == "DRC"
 
 
 def test_failed_rerun_removes_old_production_files(damaged):

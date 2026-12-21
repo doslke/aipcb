@@ -397,10 +397,13 @@ def inductor(b: Board):
 
 
 # -- capacitors ---------------------------------------------------------------
-@rule("ER10", "decoupling and regulator capacitors")
-def capacitors(b: Board):
-    """Match every capacitor a maker asks for with a different capacitor on that net."""
-    out = []
+def match_caps(b: Board) -> tuple[list[tuple[str, str, str, str]], list[tuple[float, str, str, str, str]]]:
+    """Give every capacitor a maker asks for a different capacitor on that net.
+
+    Returns (capacitor, chip, pin, net) for what was found and
+    (farad, kind, chip, pin, net) for what is missing.
+    """
+    found, missing = [], []
     asks: dict[str, list] = defaultdict(list)
     for r, c in b.chips.items():
         for cap in c.caps:
@@ -410,12 +413,15 @@ def capacitors(b: Board):
         have = [(b.val(q, "capacitance"), b.kinds[q], b.val(q, "esr"), q) for q in b.on(net) if b.kinds.get(q) in ("mlcc", "tantalum") and b.across(q, net) == GND]
         for farad, kind, r, pin in sorted(need, key=lambda x: (x[1] == "any", -x[0])):
             def fits(h):
-                value, k, esr, _ = h
-                return (kind == "any" or (kind == "ceramic" and k == "mlcc") or (kind == "tantalum" and k == "tantalum" and esr and 0.1 <= esr <= 10))
+                _, k, esr, _ = h
+                return kind == "any" or (kind == "ceramic" and k == "mlcc") or (kind == "tantalum" and k == "tantalum" and esr and 0.1 <= esr <= 10)
             left, used = farad * 0.79, []
             # A small capacitor is there for fast current pulses; a large one cannot stand in for it.
             most = 10.1 * farad if farad < 0.9e-6 else math.inf
-            for h in sorted((h for h in have if fits(h) and h[0] <= most), key=lambda h: (h[0] < farad * 0.79, abs(h[0] - farad))):
+            # Among equals prefer the block the chip is in, so that parts drawn together stay together.
+            home = b.circuit.component(r).block
+            for h in sorted((h for h in have if fits(h) and h[0] <= most),
+                            key=lambda h: (h[0] < farad * 0.79, abs(h[0] - farad), b.circuit.component(h[3]).block != home, h[3])):
                 if left <= 0:
                     break
                 if h[0] < farad * 0.2:
@@ -423,13 +429,19 @@ def capacitors(b: Board):
                 left -= h[0]
                 used.append(h)
             if left > 0:
-                what = {"any": "", "ceramic": "ceramic ", "tantalum": "tantalum "}[kind]
-                out.append(_err("ER10", [r], [net], f"{r} pin {pin} needs {fmt(farad, 'F')} of {what}capacitance to ground on {net}, which is missing or already counted for another pin",
-                                f"add {fmt(farad, 'F')} next to {r}"))
+                missing.append((farad, kind, r, pin, net))
             else:
                 for h in used:
                     have.remove(h)
-    return out
+                    found.append((h[3], r, pin, net))
+    return found, missing
+
+
+@rule("ER10", "decoupling and regulator capacitors")
+def capacitors(b: Board):
+    return [_err("ER10", [r], [net], f"{r} pin {pin} needs {fmt(farad, 'F')} of {'' if kind == 'any' else kind + ' '}capacitance to ground on {net}, "
+                 "which is missing or already counted for another pin", f"add {fmt(farad, 'F')} next to {r}")
+            for farad, kind, r, pin, net in match_caps(b)[1]]
 
 
 @rule("ER11", "capacitors at reset and enable pins")

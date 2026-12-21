@@ -52,7 +52,7 @@ def choose(path: Path, out: Path):
     return req, res
 
 
-def run_design(path: Path, out: Path | None) -> int:
+def run_design(path: Path, out: Path | None, board: bool = False) -> int:
     from .design.compose import DesignSpec
     from .design.run import design
     spec = DesignSpec.model_validate_json(path.read_text(encoding="utf-8"))
@@ -67,6 +67,21 @@ def run_design(path: Path, out: Path | None) -> int:
         print(f"warn  {f.rule} {f.message}")
     if res.gate_error:
         print(f"FAIL  {res.gate_error}")
+    if board and res.ok:
+        from .layout.run import finish, layout, report
+        made = layout(res.best, folder, log=print)
+        for c in sorted(made.candidates, key=lambda c: c.rank()):
+            s = c.score
+            print(f"{'pass' if c.ok else 'FAIL'}  seed {c.seed:3}  {c.seconds:5.1f}s  "
+                  + (f"errors {s['errors']} warnings {s['warnings']} cost {s['cost']} vias {s['vias']}" if s else c.problem[:160]))
+        run = finish(res.best, made, folder)
+        report(res.best, made, run, folder)
+        for f in made.best.findings if made.best else []:
+            print(f"warn  {f.rule} {f.message}")
+        if made.gate_error:
+            print(f"FAIL  {made.gate_error}")
+        print(f"{'PASS' if made.ok else 'FAIL'}  {folder.resolve()}")
+        return 0 if made.ok else 1
     print(f"{'PASS' if res.ok else 'FAIL'}  {folder.resolve()}")
     return 0 if res.ok else 1
 
@@ -81,6 +96,9 @@ def main(argv: list[str] | None = None) -> int:
     d = sub.add_parser("design", help="blocks -> cheapest circuit that passes every rule, as a schematic")
     d.add_argument("spec", type=Path)
     d.add_argument("-o", "--out", type=Path)
+    m = sub.add_parser("make", help="design, then place and route: everything up to production files")
+    m.add_argument("spec", type=Path)
+    m.add_argument("-o", "--out", type=Path)
     s = sub.add_parser("select", help="choose parts within price limits")
     s.add_argument("request", type=Path)
     s.add_argument("-o", "--out", type=Path)
@@ -90,8 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "fetch-parts":
         return fetch_parts()
     try:
-        if a.cmd == "design":
-            return run_design(a.spec, a.out)
+        if a.cmd in ("design", "make"):
+            return run_design(a.spec, a.out, board=a.cmd == "make")
         if a.cmd == "select":
             return 0 if choose(a.request, a.out or Path("runs") / a.request.name.split(".")[0])[1].ok else 1
         circuit, board = load_design(a.design)

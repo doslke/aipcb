@@ -5,6 +5,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import product
+from typing import Literal
 
 from pydantic import Field, model_validator
 
@@ -27,6 +28,11 @@ class BlockSpec(Strict):
     params: dict = {}
 
 
+class Outline(Strict):
+    width: float = Field(gt=5, le=400)
+    height: float = Field(gt=5, le=400)
+
+
 class DesignSpec(Strict):
     name: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     boards: int = Field(gt=0)
@@ -37,6 +43,8 @@ class DesignSpec(Strict):
     nets: dict[str, list[str]]  # net name -> "block.port"
     loads: dict[str, float] = {}  # extra current drawn from a net by things off this board, A
     i2c_hz: float = 100e3
+    board: Outline | None = None  # chosen from the parts when left out
+    sides: dict[str, Literal["left", "right", "top", "bottom"]] = {}  # block -> board edge for its connector
 
     @model_validator(mode="after")
     def _ids(self):
@@ -46,6 +54,9 @@ class DesignSpec(Strict):
         for n in self.loads:
             if n not in self.nets:
                 raise ValueError(f"load on unknown net {n!r}")
+        for s in self.sides:
+            if s not in ids:
+                raise ValueError(f"side given for unknown block {s!r}")
         return self
 
 

@@ -28,7 +28,7 @@ from aipcb.design.run import design, evaluate
 from aipcb.pipeline import Run
 from aipcb.select.mapping import footprint_pads
 
-GOOD = ["sensor_node", "dc_logger", "usb_meter", "pmos", "ams"]
+GOOD = ["sensor_node", "dc_logger", "usb_meter", "gateway", "pmos", "ams"]
 
 
 def spec_of(name, **change):

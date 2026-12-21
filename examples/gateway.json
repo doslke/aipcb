@@ -1,0 +1,35 @@
+{
+  "name": "gateway",
+  "boards": 10,
+  "costs": {"usd_cny": 6.7},
+  "price": {"per_part": {"max": 40}, "bom_max": 120},
+  "ambient_max": 45,
+  "board": {"width": 70, "height": 45},
+  "sides": {"power": "left", "wifi": "top", "sensors": "right"},
+  "blocks": [
+    {"id": "power", "module": "dc_in", "params": {"vmin": 9, "vmax": 13, "i_max": 0.9}},
+    {"id": "five", "module": "buck", "params": {"vout": 5.0, "vin_max": 13, "i_max": 0.8}},
+    {"id": "three", "module": "ldo"},
+    {"id": "wifi", "module": "esp32c3"},
+    {"id": "inside", "module": "i2c_sensor", "params": {"chip": "TMP102"}},
+    {"id": "outside", "module": "i2c_sensor", "params": {"chip": "SHT40", "pullups": false}},
+    {"id": "online", "module": "led", "params": {"color": "Green", "ma": 1}},
+    {"id": "alarm", "module": "led", "params": {"color": "Red"}},
+    {"id": "key", "module": "button"},
+    {"id": "sensors", "module": "header", "params": {"pins": ["V5", "V3", "SDA", "SCL", "GND"]}},
+    {"id": "console", "module": "header", "params": {"pins": ["TX", "RX", "GND"], "roles": {"TX": "uart_rx", "RX": "uart_tx"}}}
+  ],
+  "nets": {
+    "VIN": ["power.out", "five.in"],
+    "+5V": ["five.out", "three.in", "sensors.V5"],
+    "+3V3": ["three.out", "wifi.vdd", "inside.vdd", "outside.vdd", "key.vdd", "sensors.V3"],
+    "SDA": ["wifi.IO4", "inside.sda", "outside.sda", "sensors.SDA"],
+    "SCL": ["wifi.IO5", "inside.scl", "outside.scl", "sensors.SCL"],
+    "ONLINE": ["wifi.IO6", "online.a"],
+    "ALARM": ["wifi.IO7", "alarm.a"],
+    "KEY": ["wifi.IO3", "key.out"],
+    "UART_TX": ["wifi.IO21/TXD", "console.TX"],
+    "UART_RX": ["wifi.IO20/RXD", "console.RX"]
+  },
+  "loads": {"+5V": 0.2}
+}

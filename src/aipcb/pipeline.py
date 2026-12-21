@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import re
 import shutil
 import time
 import zipfile
@@ -26,6 +27,24 @@ ALLOWED_IGNORED = {
 }
 COPPER = ["F.Cu", "B.Cu"]
 LAYERS = COPPER + ["F.Mask", "B.Mask", "F.Paste", "B.Paste", "F.SilkS", "B.SilkS", "Edge.Cuts"]
+
+
+def _prepare_dsn(dsn: Path, mm: float) -> None:
+    """Shrink the outline the router sees: it applies track clearance there, we ask for more at the edge."""
+    text = dsn.read_text(encoding="utf-8")
+    m = re.search(r"\(boundary\s*\(path pcb 0([\d\s.\-]+)\)\s*\)", text)
+    if not m:
+        raise kicad.ToolError("no board outline in the routing file")
+    v = [float(x) for x in m[1].split()]
+    unit = 1000 * mm
+    xs, ys = v[::2], v[1::2]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    if any(x not in (x0, x1) for x in xs) or any(y not in (y0, y1) for y in ys):
+        return  # not a plain rectangle: leave it alone, DRC still checks the edge
+    inner = [c for x, y in zip(xs, ys) for c in (x + unit if x == x0 else x - unit, y + unit if y == y0 else y - unit)]
+    # Ten microns more clearance than we need: the router rounds, and a hair under the limit still fails.
+    text = text[:m.end()] + re.sub(r"\(clearance (\d+(?:\.\d+)?)\)", lambda c: f"(clearance {float(c[1]) + 10:g})", text[m.end():])
+    dsn.write_text(text[:m.start(1)] + "  " + "  ".join(f"{c:g}" if abs(c) < 1e5 else f"{c:.1f}" for c in inner) + text[m.end(1):], encoding="utf-8", newline="\n")
 
 
 class GateFailed(RuntimeError):
@@ -53,6 +72,9 @@ class Run:
         self.gates: list[Gate] = []
         self.timing: dict[str, float] = {}
         self.facts: dict = {}
+        self.built: dict = {}
+        self.waived: list[str] = []
+        self.locked: int | None = None  # critical segments laid before autorouting
 
     # -- gates ---------------------------------------------------------
     def gate(self, id: str, title: str, problems: list[str]) -> None:
@@ -81,11 +103,13 @@ class Run:
     def check_schematic(self) -> None:
         back = kicad.netlist(self.sch, self.work / "netlist.xml")
         # KiCad gives each open pin a net of its own; those must be exactly the pins meant to be open.
+        open_nets = {n.replace("/", "{slash}"): sorted(v) for n, v in back.items() if n.startswith("unconnected-(")}
         loose = {n for name in [k for k in back if k.startswith("unconnected-(")] for n in back.pop(name)}
         meant = {n for p in self.circuit.no_connects for n in self.circuit.resolve(p)}
         diff = [f"{n}: expected {sorted(self.netlist.get(n, []))}, file has {sorted(back.get(n, []))}"
                 for n in sorted(self.netlist.keys() | back.keys()) if self.netlist.get(n) != back.get(n)]
         diff += [f"pin {r}.{n} is {'open in the file only' if (r, n) in loose else 'meant to be open but is connected'}" for r, n in sorted(loose ^ meant)]
+        self.open_nets = open_nets
         self.gate("PR03", "schematic file reads back as the same netlist", diff)
         rep = kicad.erc(self.sch, self.work / "erc.json")
         self._nothing_silenced("PR01-ERC", rep)
@@ -101,18 +125,20 @@ class Run:
             fields = {k: sym.prop(k) for k in ("Datasheet", "Description")} | c.attrs
             comps.append({"ref": c.ref, "value": c.value, "footprint": c.footprint, "fields": fields,
                           "uuid": schematic.uid(self.circuit.name, c.ref), **self.board.places[c.ref].model_dump()})
-        kicad.worker("build", {
+        self.built = kicad.worker("build", {
             "name": self.circuit.name, "pcb": str(self.pcb), "footprint_dir": str(config.footprint_dir()),
-            "components": comps, "nets": {k: sorted(v) for k, v in self.netlist.items()},
-            "width": self.board.width, "height": self.board.height, "pour_net": self.board.pour_net,
+            "components": comps, "nets": {k: sorted(v) for k, v in self.netlist.items()} | self.open_nets,
+            "width": self.board.width, "height": self.board.height,
             "locked_tracks": [t.model_dump() for t in self.board.locked_tracks]}, self.work)
 
     def route(self) -> None:
         dsn, ses = self.work / "board.dsn", self.work / "board.ses"
         kicad.worker("export_dsn", {"pcb": str(self.pcb), "dsn": str(dsn)}, self.work)
+        _prepare_dsn(dsn, 0.2)
         (self.work / "freerouting.log").write_text(kicad.route(dsn, ses), encoding="utf-8")
-        self.facts = kicad.worker("import_ses", {"pcb": str(self.pcb), "ses": str(ses)}, self.work)
-        want = sum(len(t.points) - 1 for t in self.board.locked_tracks)
+        self.facts = kicad.worker("import_ses", {"pcb": str(self.pcb), "ses": str(ses), "pour_net": self.board.pour_net,
+                                                     "width": self.board.width, "height": self.board.height, "keep_islands": self.locked is not None}, self.work)
+        want = sum(len(t.points) - 1 for t in self.board.locked_tracks) + (self.locked or 0)
         self.gate("LOCK", "locked critical tracks survived autorouting",
                   [] if self.facts["locked"] == want else [f"expected {want} segments, found {self.facts['locked']}"])
 
@@ -121,8 +147,18 @@ class Run:
         self._nothing_silenced("PR01-DRC", rep)
         # KiCad decides this, not the router: the router can call a fenced-in ground pad connected.
         self.gate("ROUTED", "nothing left unconnected", [self._describe(v) for v in rep["unconnected_items"]])
-        self.gate("DRC", "design rules", [self._describe(v) for v in rep["violations"]])
+        self.gate("DRC", "design rules", [self._describe(v) for v in rep["violations"] if not self._waive(v)])
         self.gate("PR02", "board matches schematic", [self._describe(v) for v in rep["schematic_parity"]])
+
+    def _waive(self, v: dict) -> bool:
+        """The one accepted finding: we ourselves cut silkscreen lines that hung over the board edge."""
+        if v["type"] != "lib_footprint_mismatch":
+            return False
+        ref = next((r for r in self.built.get("trimmed", []) for i in v["items"] if f" {r}" in f" {i['description']} ".replace("\u00a0", " ")), None)
+        if ref is None:
+            return False
+        self.waived.append(f"{ref} differs from its library footprint: silkscreen lines beyond the board edge were removed")
+        return True
 
     def export(self) -> None:
         cli, tmp, name = config.kicad_cli(), self.work / "production", self.circuit.name

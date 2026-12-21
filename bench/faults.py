@@ -23,6 +23,7 @@ CHOICE = {
     "dc_logger": {"input": "schottky", "conv": "TPS563201", "mcu": "STM32F103C8", "temp_a": "TMP102", "temp_b": "TMP102"},
     "usb_meter": {"reg": "AP2112K-3.3", "mcu": "STM32G030F6", "sense": "SHT30"},
     "pmos": {"input": "AO3401A", "conv": "AP63203", "mcu": "STM32F103C8", "temp_a": "TMP102", "temp_b": "TMP102"},
+    "gateway": {"power": "schottky", "five": "AP63205", "three": "AP2112K-3.3", "inside": "TMP102", "outside": "SHT40"},
     "ams": {"reg": "AMS1117-3.3", "mcu": "STM32G030F6", "sense": "SHT30"},
 }
 
