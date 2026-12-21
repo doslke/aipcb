@@ -7,6 +7,7 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from .. import config, symbols
+from ..design.chips import CHIPS
 from ..sexpr import find_all, loads
 from .catalog import DATA, Part
 
@@ -55,6 +56,11 @@ def _generic(p: Part) -> Mapped | None:
         return fp and Mapped("Device:C_Polarized", fp)
     if c == "inductor":
         fp = _chips("Inductor_SMD", "L", _IND).get(pkg)
+        # Two series whose size code is part of both the part number and the KiCad footprint name.
+        m = re.match(r"(FNR|SWPA)(\d{4}S)", p.mpn)
+        if m and re.search("cjiang" if m[1] == "FNR" else "Sunlord", p.mfr):
+            name = f"Inductor_SMD:L_{'Changjiang_FNR' if m[1] == 'FNR' else 'Sunlord_SWPA'}{m[2]}"
+            fp = name if footprint_pads(name) == ("1", "2") else None
         return fp and Mapped("Device:L", fp)
     if c == "led":
         fp = _chips("LED_SMD", "LED", {k: _METRIC[k] for k in ("0402", "0603", "0805", "1206")}).get(pkg)
@@ -70,7 +76,7 @@ def _generic(p: Part) -> Mapped | None:
         return sym and Mapped(sym, fp)
     if c == "ptc":
         fp = _chips("Fuse", "Fuse", {k: _METRIC[k] for k in ("0402", "0603", "0805", "1206", "1210", "1812")}).get(pkg)
-        return fp and Mapped("Device:Polyfuse", fp)
+        return fp and Mapped("Device:Fuse", fp)
     return None
 
 
@@ -196,6 +202,11 @@ _EXACT = {
 
 
 def explain(p: Part) -> tuple[Mapped | None, str]:
+    if p.category in ("chip", "hardware"):
+        c = CHIPS[p.params["chip"]]
+        if {q.number for q in symbols.load(c.symbol).pins} != set(footprint_pads(c.footprint)):
+            return None, f"{c.symbol} and {c.footprint} disagree on pins"
+        return Mapped(c.symbol, c.footprint), ""
     if p.mpn in _EXACT:
         m = _EXACT[p.mpn]
         if {q.number for q in symbols.load(m.symbol).pins} != set(footprint_pads(m.footprint)):

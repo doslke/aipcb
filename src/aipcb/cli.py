@@ -52,6 +52,25 @@ def choose(path: Path, out: Path):
     return req, res
 
 
+def run_design(path: Path, out: Path | None) -> int:
+    from .design.compose import DesignSpec
+    from .design.run import design
+    spec = DesignSpec.model_validate_json(path.read_text(encoding="utf-8"))
+    folder = out or Path("runs") / spec.name
+    res = design(spec, folder)
+    for at in sorted(res.attempts, key=lambda x: (not x.ok, x.cost or 1e9)):
+        cost = "      -" if at.cost is None else f"¥{at.cost:6.2f}"
+        print(f"{'pass' if at.ok else 'FAIL'}  {cost}  {', '.join(at.choice.values()) or 'only combination'}")
+        for t in [at.problem] if at.problem else [f"{f.rule} {f.message}" for f in at.errors]:
+            print(f"        {t}")
+    for f in res.best.findings if res.best else []:
+        print(f"warn  {f.rule} {f.message}")
+    if res.gate_error:
+        print(f"FAIL  {res.gate_error}")
+    print(f"{'PASS' if res.ok else 'FAIL'}  {folder.resolve()}")
+    return 0 if res.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="aipcb")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -59,6 +78,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("design", type=Path)
     b.add_argument("-p", "--parts", type=Path, help="parts request; fills in the circuit before building")
     b.add_argument("-o", "--out", type=Path)
+    d = sub.add_parser("design", help="blocks -> cheapest circuit that passes every rule, as a schematic")
+    d.add_argument("spec", type=Path)
+    d.add_argument("-o", "--out", type=Path)
     s = sub.add_parser("select", help="choose parts within price limits")
     s.add_argument("request", type=Path)
     s.add_argument("-o", "--out", type=Path)
@@ -68,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "fetch-parts":
         return fetch_parts()
     try:
+        if a.cmd == "design":
+            return run_design(a.spec, a.out)
         if a.cmd == "select":
             return 0 if choose(a.request, a.out or Path("runs") / a.request.name.split(".")[0])[1].ok else 1
         circuit, board = load_design(a.design)

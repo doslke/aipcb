@@ -16,6 +16,7 @@ class Component(BaseModel):
     footprint: str
     value: str
     attrs: dict[str, str] = Field(default_factory=dict)
+    block: str = ""  # functional group, used to arrange the drawing
 
 
 class Net(BaseModel):

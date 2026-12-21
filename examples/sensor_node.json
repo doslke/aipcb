@@ -1,0 +1,26 @@
+{
+  "name": "sensor_node",
+  "boards": 20,
+  "costs": {"usd_cny": 6.7},
+  "price": {"per_part": {"max": 40}, "bom_max": 80},
+  "ambient_max": 45,
+  "blocks": [
+    {"id": "usb", "module": "usb_c_sink", "params": {"i_max": 0.5, "data": true}},
+    {"id": "reg", "module": "ldo"},
+    {"id": "mcu", "module": "esp32c3"},
+    {"id": "sense", "module": "i2c_sensor"},
+    {"id": "status", "module": "led", "params": {"color": "Red"}},
+    {"id": "debug", "module": "header", "params": {"pins": ["GND", "TX", "RX"], "roles": {"TX": "uart_rx", "RX": "uart_tx"}}}
+  ],
+  "nets": {
+    "VUSB": ["usb.out", "reg.in"],
+    "+3V3": ["reg.out", "mcu.vdd", "sense.vdd"],
+    "USB_DP": ["usb.dp", "mcu.IO19"],
+    "USB_DN": ["usb.dn", "mcu.IO18"],
+    "SDA": ["mcu.IO4", "sense.sda"],
+    "SCL": ["mcu.IO5", "sense.scl"],
+    "LED": ["mcu.IO6", "status.a"],
+    "UART_TX": ["mcu.IO21/TXD", "debug.TX"],
+    "UART_RX": ["mcu.IO20/RXD", "debug.RX"]
+  }
+}

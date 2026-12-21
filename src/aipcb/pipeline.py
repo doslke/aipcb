@@ -80,8 +80,12 @@ class Run:
 
     def check_schematic(self) -> None:
         back = kicad.netlist(self.sch, self.work / "netlist.xml")
+        # KiCad gives each open pin a net of its own; those must be exactly the pins meant to be open.
+        loose = {n for name in [k for k in back if k.startswith("unconnected-(")] for n in back.pop(name)}
+        meant = {n for p in self.circuit.no_connects for n in self.circuit.resolve(p)}
         diff = [f"{n}: expected {sorted(self.netlist.get(n, []))}, file has {sorted(back.get(n, []))}"
                 for n in sorted(self.netlist.keys() | back.keys()) if self.netlist.get(n) != back.get(n)]
+        diff += [f"pin {r}.{n} is {'open in the file only' if (r, n) in loose else 'meant to be open but is connected'}" for r, n in sorted(loose ^ meant)]
         self.gate("PR03", "schematic file reads back as the same netlist", diff)
         rep = kicad.erc(self.sch, self.work / "erc.json")
         self._nothing_silenced("PR01-ERC", rep)

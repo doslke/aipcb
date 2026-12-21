@@ -1,0 +1,31 @@
+{
+  "name": "dc_logger",
+  "boards": 10,
+  "costs": {"usd_cny": 6.7},
+  "price": {"per_part": {"max": 30}, "bom_max": 90},
+  "ambient_max": 50,
+  "blocks": [
+    {"id": "input", "module": "dc_in", "params": {"vmin": 9, "vmax": 14, "i_max": 0.8}},
+    {"id": "conv", "module": "buck", "params": {"vout": 3.3, "vin_max": 14, "i_max": 0.8}},
+    {"id": "mcu", "module": "stm32_min"},
+    {"id": "temp_a", "module": "i2c_sensor", "params": {"chip": "TMP102"}},
+    {"id": "temp_b", "module": "i2c_sensor", "params": {"chip": "TMP102", "address": "high", "pullups": false}},
+    {"id": "key", "module": "button"},
+    {"id": "power", "module": "led", "params": {"color": "Green"}},
+    {"id": "swd", "module": "header", "params": {"pins": ["VREF", "SWDIO", "SWCLK", "GND"]}},
+    {"id": "ext", "module": "header", "params": {"pins": ["V", "TX", "RX", "GND"], "roles": {"TX": "uart_rx", "RX": "uart_tx"}}}
+  ],
+  "nets": {
+    "VIN": ["input.out", "conv.in"],
+    "+3V3": ["conv.out", "mcu.vdd", "temp_a.vdd", "temp_b.vdd", "key.vdd", "power.a", "swd.VREF", "ext.V"],
+    "SDA": ["mcu.PB7", "temp_a.sda", "temp_b.sda"],
+    "SCL": ["mcu.PB6", "temp_a.scl", "temp_b.scl"],
+    "KEY": ["mcu.PA0", "key.out"],
+    "SWDIO": ["mcu.PA13", "swd.SWDIO"],
+    "SWCLK": ["mcu.PA14", "swd.SWCLK"],
+    "UART_TX": ["mcu.PA9", "ext.TX"],
+    "UART_RX": ["mcu.PA10", "ext.RX"]
+  },
+  "loads": {"+3V3": 0.3},
+  "i2c_hz": 100000
+}

@@ -5,6 +5,7 @@ Prices there are US dollars.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -13,11 +14,17 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from ..design.chips import CHIPS, find as find_chip
 from .units import parse
+
+def hash_chips() -> str:
+    text = repr(sorted((k, c.parts, c.hardware) for k, c in CHIPS.items()))
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
 
 DATA = Path(__file__).resolve().parents[3] / "data"
 RAW, DB = DATA / "jlc.sqlite3", DATA / "catalog.sqlite3"
-SCHEMA = 2
+SCHEMA = f"3:{hash_chips()}"
 
 
 @dataclass(frozen=True)
@@ -96,6 +103,9 @@ CATEGORIES: dict[str, Category] = {
     "tact_switch": Category(("Tactile Switches",), {
         "length": F("Length", "mm", lo=1, hi=30, required=R), "width": F("Width", "mm", lo=1, hi=30, required=R),
         "height": F("Switch Height", "mm", lo=0.2, hi=40, required=R), "mounting": F("Mounting Type", required=R)}, True),
+    # Parts whose datasheet has been read, from any catalogue section: see design/chips.py.
+    "chip": Category((), {"chip": F("chip", required=R)}),
+    "hardware": Category((), {"chip": F("chip", required=R)}, True),
 }
 
 
@@ -188,34 +198,21 @@ def build(raw: Path = RAW, out: Path = DB) -> dict[str, tuple[int, int]]:
     tmp = out.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     dst = sqlite3.connect(tmp)
-    dst.execute("create table parts(lcsc integer primary key, category text, ok integer, doc text)")
+    dst.execute("create table parts(lcsc integer, category text, ok integer, doc text, primary key(lcsc, category))")
     dst.execute("create table meta(k text primary key, v text)")
     stats = {n: [0, 0] for n in CATEGORIES}
+    # (lcsc, category) is unique: a chip may also be listed in its ordinary category.
+    numbers = sorted({n for c in CHIPS.values() for n, _ in c.parts})
     marks = ",".join("?" * len(by_sub))
     for r in src.execute(f"""select lcsc, subcategory, mfr, manufacturer, package, joints, library_type, preferred, stock,
                              price, attrition, fetched_at, datasheet, attributes from jlc_components
-                             where category != '' and present = 1 and subcategory in ({marks})""", tuple(by_sub)):
-        name = by_sub[r[1]]
-        cat = CATEGORIES[name]
-        try:
-            attrs = json.loads(r[13] or "{}")
-        except ValueError:
-            attrs = {}
-        if cat.where and cat.where[1].lower() not in attrs.get(cat.where[0], "").lower():
-            continue
-        params, problems = read_params(cat, attrs)
-        try:
-            tiers = [(t.qty, t.usd) for t in parse_price(r[9])]
-        except ValueError as e:
-            tiers = []
-            problems.append(str(e))
-        att = json.loads(r[10] or "{}")
-        lib = "basic" if r[6] == "base" else "preferred" if r[7] else "extended"
-        doc = [r[2], r[3], r[4], r[5], lib, r[8], tiers, int(att.get("leastPatchNumber") or 0),
-               int(att.get("lossNumber") or 0), r[11], r[12], params, problems]
-        dst.execute("insert into parts values(?,?,?,?)", (r[0], name, int(not problems), json.dumps(doc, ensure_ascii=False)))
-        stats[name][0] += 1
-        stats[name][1] += not problems
+                             where category != '' and present = 1 and (subcategory in ({marks}) or mfr in ({",".join("?" * len(numbers))}))""",
+                         (*by_sub, *numbers)):
+        rows = [(by_sub[r[1]], None)] if r[1] in by_sub else []
+        if chip := find_chip(r[2], r[3]):
+            rows.append(("hardware" if chip.hardware else "chip", chip.key))
+        for name, key in rows:
+            _store(dst, stats, r, name, key)
     dst.execute("create index by_cat on parts(category, ok)")
     dst.executemany("insert into meta values(?,?)", [("schema", str(SCHEMA)), ("raw_mtime", str(raw.stat().st_mtime_ns)), ("built", str(int(time.time())))])
     dst.commit()
@@ -223,6 +220,31 @@ def build(raw: Path = RAW, out: Path = DB) -> dict[str, tuple[int, int]]:
     load.cache_clear()
     tmp.replace(out)
     return {k: tuple(v) for k, v in stats.items()}
+
+
+def _store(dst, stats: dict, r: tuple, name: str, key: str | None) -> None:
+    cat = CATEGORIES[name]
+    try:
+        attrs = json.loads(r[13] or "{}")
+    except ValueError:
+        attrs = {}
+    if key:
+        attrs = {"chip": key}
+    if cat.where and cat.where[1].lower() not in attrs.get(cat.where[0], "").lower():
+        return
+    params, problems = read_params(cat, attrs)
+    try:
+        tiers = [(t.qty, t.usd) for t in parse_price(r[9])]
+    except ValueError as e:
+        tiers = []
+        problems.append(str(e))
+    att = json.loads(r[10] or "{}")
+    lib = "basic" if r[6] == "base" else "preferred" if r[7] else "extended"
+    doc = [r[2], r[3], r[4], r[5], lib, r[8], tiers, int(att.get("leastPatchNumber") or 0),
+           int(att.get("lossNumber") or 0), r[11], r[12], params, problems]
+    dst.execute("insert into parts values(?,?,?,?)", (r[0], name, int(not problems), json.dumps(doc, ensure_ascii=False)))
+    stats[name][0] += 1
+    stats[name][1] += not problems
 
 
 def ensure() -> None:
