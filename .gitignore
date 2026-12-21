@@ -1,0 +1,43 @@
+# local-only notes, never published
+/CLAUDE.md
+/docs/DEV.md
+
+# secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+credentials*.json
+.claude/settings.local.json
+
+# python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# large or third-party, never committed
+/data/
+/runs/
+/tools/
+*.sqlite3
+*.db
+*.jar
+
+# kicad temporaries
+*-backups/
+*.kicad_prl
+fp-info-cache
+~*.lck
+*.lck
+
+# os / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
