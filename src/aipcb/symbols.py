@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -44,10 +43,10 @@ def _lib_text(path: Path) -> str:
 def _raw(path: Path, name: str) -> list:
     """Parse one top-level symbol without parsing the whole (large) library."""
     text = _lib_text(path)
-    m = re.search(r'^\t\(symbol "' + re.escape(name) + r'"$.*?^\t\)$', text, re.S | re.M)
-    if not m:
+    start = text.find(f'\n\t(symbol "{name}"\n')
+    if start < 0:
         raise SymbolError(f"symbol {name!r} not in {path.name}")
-    return loads(m.group(0))
+    return loads(text[start:text.index("\n\t)\n", start) + 3])
 
 
 def _flatten(path: Path, name: str) -> list:

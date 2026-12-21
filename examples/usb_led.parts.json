@@ -1,0 +1,23 @@
+{
+  "name": "usb_led",
+  "boards": 5,
+  "costs": {"usd_cny": 6.7, "feeder_fee_usd": 3.0},
+  "price": {"per_part": {"min": 0.2, "max": 8}, "by_category": {"usb": {"max": 8}}, "bom_max": 25},
+  "slots": [
+    {"id": "usb", "refs": ["J1"], "category": "usb", "symbol": "Connector:USB_C_Receptacle_PowerOnly_6P"},
+    {"id": "cc_pulldown", "refs": ["R1", "R2"], "category": "resistor", "packages": ["0603"],
+     "need": [{"param": "resistance", "op": "=", "value": "5.1kΩ"}, {"param": "tolerance", "op": "<=", "value": "1%"}]},
+    {"id": "c_in", "refs": ["C1"], "category": "mlcc", "packages": ["0805"],
+     "need": [{"param": "capacitance", "op": "=", "value": "10uF"}, {"param": "voltage", "op": ">=", "value": "10V"},
+              {"param": "dielectric", "op": "in", "value": ["X5R", "X7R"]}]},
+    {"id": "ldo", "refs": ["U1"], "category": "ldo", "symbol": "Regulator_Linear:AMS1117-3.3",
+     "need": [{"param": "vout", "op": "=", "value": "3.3V"}, {"param": "iout", "op": ">=", "value": "500mA"}, {"param": "vin_max", "op": ">=", "value": "6V"}]},
+    {"id": "c_out", "refs": ["C2"], "category": "tantalum",
+     "need": [{"param": "capacitance", "op": "=", "value": "22uF"}, {"param": "voltage", "op": ">=", "value": "10V"},
+              {"param": "esr", "op": "<=", "value": "5Ω"}, {"param": "esr", "op": ">=", "value": "0.3Ω"}]},
+    {"id": "r_led", "refs": ["R3"], "category": "resistor", "packages": ["0603"],
+     "need": [{"param": "resistance", "op": "=", "value": "1kΩ"}, {"param": "tolerance", "op": "<=", "value": "5%"}]},
+    {"id": "led", "refs": ["D1"], "category": "led", "packages": ["0603"],
+     "need": [{"param": "vf_max", "op": "<=", "value": "2.6V"}]}
+  ]
+}

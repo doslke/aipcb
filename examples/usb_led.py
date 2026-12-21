@@ -15,7 +15,9 @@ circuit = Circuit(
         C(ref="C1", symbol="Device:C", value="10uF 25V", footprint=C0805),
         C(ref="U1", symbol="Regulator_Linear:AMS1117-3.3", value="AMS1117-3.3",
           footprint="Package_TO_SOT_SMD:SOT-223-3_TabPin2"),
-        C(ref="C2", symbol="Device:C", value="22uF 10V", footprint=C0805),
+        # AMS1117 needs some series resistance at its output, so tantalum rather than ceramic.
+        C(ref="C2", symbol="Device:C_Polarized", value="22uF 10V",
+          footprint="Capacitor_Tantalum_SMD:CP_EIA-3528-21_Kemet-B"),
         C(ref="R3", symbol="Device:R", value="1k", footprint=R0603),
         C(ref="D1", symbol="Device:LED", value="GREEN", footprint="LED_SMD:LED_0603_1608Metric"),
     ],
@@ -37,9 +39,9 @@ board = BoardSpec(width=40, height=25, places={
     "R2": Place(x=10.5, y=14.1, rot=0),
     "C1": Place(x=16, y=12.5, rot=90),
     "U1": Place(x=23, y=12.5, rot=0),
-    "C2": Place(x=30, y=12.5, rot=90),
-    "R3": Place(x=34, y=9, rot=90),
-    "D1": Place(x=34, y=15, rot=90),
+    "C2": Place(x=31.5, y=12.5, rot=90),
+    "R3": Place(x=36, y=9, rot=90),
+    "D1": Place(x=36, y=15, rot=90),
 }, locked_tracks=[
     # Join the two VBUS pads behind the connector so the router does not fence in a GND pad.
     Track(net="VBUS", width=0.5, points=[(6.48, 10.98), (5.2, 10.98), (5.2, 14.02), (6.48, 14.02)]),

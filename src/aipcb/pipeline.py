@@ -41,7 +41,7 @@ class Gate:
 
 
 class Run:
-    def __init__(self, circuit: Circuit, board: BoardSpec, folder: Path):
+    def __init__(self, circuit: Circuit, board: BoardSpec, folder: Path, priced: bool = False):
         self.circuit, self.board = circuit, board
         self.dir = folder.resolve()
         self.work = self.dir / "work"
@@ -49,6 +49,7 @@ class Run:
         self.sch = self.dir / f"{circuit.name}.kicad_sch"
         self.pcb = self.dir / f"{circuit.name}.kicad_pcb"
         self.pro = self.dir / f"{circuit.name}.kicad_pro"
+        self.priced = priced  # parts were chosen from the catalogue, so each must carry its order code
         self.gates: list[Gate] = []
         self.timing: dict[str, float] = {}
         self.facts: dict = {}
@@ -128,8 +129,8 @@ class Run:
         kicad.run([cli, "pcb", "export", "drill", "--format", "excellon", "--excellon-units", "mm", "-o", f"{gerb}/", self.pcb])
         kicad.run([cli, "pcb", "export", "pos", "--format", "csv", "--units", "mm", "--side", "both",
                    "-o", tmp / f"{name}-pos.csv", self.pcb])
-        kicad.run([cli, "sch", "export", "bom", "--fields", "Reference,Value,Footprint,${QUANTITY}",
-                   "--labels", "Reference,Value,Footprint,Qty", "--group-by", "Value,Footprint",
+        kicad.run([cli, "sch", "export", "bom", "--fields", "Value,Reference,Footprint,LCSC,MPN,${QUANTITY}",
+                   "--labels", "Comment,Designator,Footprint,LCSC Part #,MPN,Qty", "--group-by", "Value,Footprint,LCSC",
                    "--ref-range-delimiter", "", "-o", tmp / f"{name}-bom.csv", self.sch])
         problems = []
         files = {p.name: p for p in gerb.iterdir()}
@@ -141,7 +142,12 @@ class Run:
             problems.append("no drill file")
         want = {c.ref for c in self.circuit.components}
         with open(tmp / f"{name}-bom.csv", encoding="utf-8-sig", newline="") as f:
-            bom = [r.strip() for row in csv.DictReader(f) for r in row["Reference"].split(",")]
+            rows = list(csv.DictReader(f))
+        bom = [r.strip() for row in rows for r in row["Designator"].split(",")]
+        if self.priced:
+            codes = {r.strip(): row["LCSC Part #"] for row in rows for r in row["Designator"].split(",")}
+            problems += [f"{c.ref}: BOM order code {codes.get(c.ref)!r}, chosen part {c.attrs.get('LCSC')!r}"
+                         for c in self.circuit.components if not c.attrs.get("LCSC") or codes.get(c.ref) != c.attrs["LCSC"]]
         with open(tmp / f"{name}-pos.csv", encoding="utf-8-sig", newline="") as f:
             pos = [row["Ref"] for row in csv.DictReader(f)]
         for label, got in (("BOM", bom), ("position file", pos)):

@@ -98,7 +98,7 @@ def test_missing_track_is_caught(damaged):
 def test_short_circuit_is_caught(damaged):
     from aipcb.sexpr import S, Sym, dumps, loads
     tree = loads(damaged.pcb.read_text(encoding="utf-8"))
-    tree.append(S("segment", S("start", 84.0, 58.175), S("end", 84.0, 59.825), S("width", 0.2),
+    tree.append(S("segment", S("start", 86.0, 58.175), S("end", 86.0, 59.825), S("width", 0.2),
                   S("layer", "F.Cu"), S("net", "LED_A"), S("uuid", "00000000-0000-4000-8000-000000000001")))
     damaged.pcb.write_text(dumps(tree) + "\n", encoding="utf-8")
     with pytest.raises(GateFailed, match="DRC.*(short|clearance)"):
