@@ -250,6 +250,7 @@ class Composer:
 
 def options(spec: DesignSpec) -> dict[str, list[str]]:
     """For every block that can use more than one chip, the chips allowed."""
+    from .chips import CHIPS
     from .modules import MODULES
     out = {}
     for b in spec.blocks:
@@ -263,7 +264,12 @@ def options(spec: DesignSpec) -> dict[str, list[str]]:
         want = b.params.get("chip")
         if want is not None and want not in m.choices:
             raise DesignError(f"{b.id}: {b.module} cannot use {want!r}; it can use {', '.join(m.choices)}")
-        out[b.id] = [want] if want else list(m.choices)
+        allowed = [want] if want else list(m.choices)
+        if b.params.get("humidity"):
+            allowed = [c for c in allowed if CHIPS[c].humidity]
+            if not allowed:
+                raise DesignError(f"{b.id}: {want} does not measure humidity")
+        out[b.id] = allowed
     return out
 
 

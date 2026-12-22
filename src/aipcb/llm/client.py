@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +98,8 @@ def strict_schema(model: type[BaseModel]) -> dict:
 class Client:
     cfg: Config
     calls: list[Call] = field(default_factory=list)
+    held: float = 0.0  # set aside for calls that are still running
+    turn: threading.Condition = field(default_factory=threading.Condition, repr=False)
 
     @property
     def spent(self) -> float:
@@ -136,12 +139,21 @@ class Client:
             raise LLMError(f"{task}: no recorded answer for this question, and asking is switched off")
         size = sum(len(m["content"]) if isinstance(m["content"], str) else sum(len(p.get("text", "")) or 4000 for p in m["content"]) for m in messages)
         expect = self.price(model, size, 12000)  # about one token per character, plus a long answer
-        if self.spent + expect > self.cfg.limit_cny:
-            raise OverBudget(f"{task}: ¥{self.spent:.2f} spent, this call could cost ¥{expect:.2f}, the limit is ¥{self.cfg.limit_cny:.2f}")
+        with self.turn:  # several calls run side by side; each must allow for what the others may still cost
+            while self.spent + self.held + expect > self.cfg.limit_cny:
+                if self.held <= 1e-9:
+                    raise OverBudget(f"{task}: ¥{self.spent:.2f} spent, this call could cost ¥{expect:.2f}, the limit is ¥{self.cfg.limit_cny:.2f}")
+                self.turn.wait()
+            self.held += expect
         t = time.perf_counter()
-        text, tin, tout = self._http(model, messages, answer.__name__, schema)
-        call = Call(task, model, tin, tout, self.price(model, tin, tout), time.perf_counter() - t, False)
-        self._note(call, messages, text)
+        try:
+            text, tin, tout = self._http(model, messages, answer.__name__, schema)
+            call = Call(task, model, tin, tout, self.price(model, tin, tout), time.perf_counter() - t, False)
+            self._note(call, messages, text)
+        finally:
+            with self.turn:
+                self.held -= expect
+                self.turn.notify_all()
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(json.dumps({"task": task, "model": model, "text": text, "tokens_in": tin, "tokens_out": tout, "cny": call.cny}, ensure_ascii=False), encoding="utf-8")
         return text

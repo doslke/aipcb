@@ -66,5 +66,8 @@ def _squash(s: str) -> str:
 
 def quoted_on(file: Path, page: int, quote: str) -> bool:
     """Whether those words really stand on that page (or the one before or after, page labels differ)."""
-    text, q = pages(file), _squash(quote)
-    return len(q) >= 8 and any(0 < n <= len(text) and q in _squash(text[n - 1]) for n in (page, page - 1, page + 1))
+    text = pages(file)
+    parts = [q for p in re.split(r"…|\.{3,}", quote) if (q := _squash(p))]  # words left out in the middle are fine
+    if not parts or max(map(len, parts)) < 8:
+        return False
+    return any(0 < n <= len(text) and all(q in _squash(text[n - 1]) for q in parts) for n in (page, page - 1, page + 1))

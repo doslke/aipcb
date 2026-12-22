@@ -23,6 +23,7 @@ import faults
 from fake_llm import FakeLLM
 
 from aipcb.cli import main
+from aipcb.design.compose import compose
 from aipcb.design.modules import MODULES
 from aipcb.llm import architect as A
 from aipcb.llm import client as C
@@ -37,8 +38,8 @@ NONE = dict.fromkeys(A.Params.model_fields)
 def draft(**change):
     block = lambda id, module, **p: {"id": id, "module": module, "params": NONE | p, "why": "x"}
     d = {"possible": True, "reason": "", "questions": [], "assumptions": ["温度传感器用 I2C"], "name": "thermo", "boards": 50, "price_part_min": None, "price_part_max": None, "price_bom_max": 40,
-         "evidence": [{"field": "price.bom_max", "quote": "每块物料不超过 40 元"}, {"field": "boards", "quote": "做 50 块"}], "ambient_max": 40, "width": None, "height": None, "sides": [], "loads": [],
-         "blocks": [block("usb", "usb_c_sink", i_max=0.2), block("reg", "ldo"), block("mcu", "stm32_min", chip="STM32G030F6"), block("sense", "i2c_sensor", chip="TMP102", pullups=True),
+         "evidence": [{"field": "price.bom_max", "quote": "每块物料不超过 40 元"}, {"field": "boards", "quote": "做 50 块"}], "ambient_max": 45, "width": None, "height": None, "sides": [], "loads": [],
+         "blocks": [block("usb", "usb_c_sink", i_max=0.2), block("reg", "ldo"), block("mcu", "stm32_min", chip="STM32G030F6"), block("sense", "i2c_sensor", chip="TMP102", pullups=True, humidity=False),
                     block("lamp", "led", color="Red"), block("swd", "header", pins=["VREF", "SWDIO", "SWCLK", "GND"])],
          "nets": [{"name": n, "ports": p} for n, p in {"VUSB": ["usb.out", "reg.in"], "+3V3": ["reg.out", "mcu.vdd", "sense.vdd", "swd.VREF"], "SDA": ["mcu.PB7/PB8", "sense.sda"],
                   "SCL": ["mcu.PB3/PB4/PB5/PB6", "sense.scl"], "LAMP": ["mcu.PA4", "lamp.a"], "SWDIO": ["mcu.PA13", "swd.SWDIO"], "SWCLK": ["mcu.PA14/PA15", "swd.SWCLK"]}.items()]}
@@ -113,6 +114,58 @@ def test_parameters_of_other_blocks_are_refused():
         A.to_spec(d, Costs(usd_cny=6.7))
 
 
+def test_humidity_is_not_dropped_for_a_cheaper_sensor(serve):
+    ask = REQUEST.replace("温度计", "温湿度计").replace("40", "80")
+    base = draft(price_bom_max=80, evidence=[{"field": "price.bom_max", "quote": "每块物料不超过 80 元"}])
+    wet = json.loads(json.dumps(base))
+    wet["blocks"][3]["params"] |= {"chip": None, "humidity": True}
+    tries = [base, wet]
+    _, c = serve(lambda r: tries.pop(0))
+    p = A.plan(c, ask, Costs(usd_cny=6.7))
+    assert "humidity" in p.rounds[0]["problems"][0] and p.status == "ok" and p.best.choice["sense"] in ("SHT30", "SHT40")
+    base["blocks"][3]["params"] |= {"chip": "TMP102", "humidity": True}
+    with pytest.raises(ValueError, match="does not measure humidity"):
+        A.judge(A.to_spec(A.Draft.model_validate(base), Costs(usd_cny=6.7)))
+
+
+def test_sensor_must_say_whether_humidity_matters():
+    d = A.Draft.model_validate(draft())
+    d.blocks[3].params.humidity = None
+    with pytest.raises(ValueError, match="set humidity"):
+        A.to_spec(d, Costs(usd_cny=6.7))
+
+
+def test_board_budget_read_as_part_price_is_sent_back(serve):
+    wrong = draft(price_part_max=40, price_bom_max=None, boards=5, evidence=[{"field": "price", "quote": "每块物料不超过 40 元"}])
+    ask = REQUEST.replace("做 50 块，", "")
+    tries = [wrong, draft(boards=5, evidence=[{"field": "price", "quote": "每块物料不超过 40 元"}])]
+    f, c = serve(lambda r: tries.pop(0) if tries else draft(possible=False, reason="预算不够"))
+    p = A.plan(c, ask, Costs(usd_cny=6.7))
+    assert "limits each component" in p.rounds[0]["problems"][0] and "too low" in p.rounds[1]["problems"][0] and p.status == "impossible"
+    assert not A.check_coverage(A.Draft.model_validate(wrong), "每个元件不超过 40 元", p.attempts[0] if p.attempts else None)
+
+
+def test_a_price_the_user_named_cannot_be_dropped():
+    d = A.Draft.model_validate(draft(price_bom_max=None))
+    assert "names a price of 40" in A.check_coverage(d, REQUEST, None)[0]
+    assert not A.check_coverage(A.Draft.model_validate(draft()), REQUEST + "不需要测湿度", None)
+
+
+def test_defaults_are_not_bent_to_fit_a_budget():
+    ask = REQUEST.replace("做 50 块，", "")
+    assert "boards = 50" in A.check_coverage(A.Draft.model_validate(draft()), ask, None)[0]
+    assert not A.check_coverage(A.Draft.model_validate(draft(boards=5)), ask, None)
+    assert not A.check_coverage(A.Draft.model_validate(draft()), ask + "做五十块", None)
+    assert "ambient_max = 25" in A.check_coverage(A.Draft.model_validate(draft(ambient_max=25)), REQUEST, None)[0]
+
+
+def test_header_needs_a_ground_pin():
+    d = A.Draft.model_validate(draft())
+    d.blocks[5].params.pins = ["VREF", "SWDIO", "SWCLK"]
+    with pytest.raises(ValueError, match="no GND pin"):
+        compose(A.to_spec(d, Costs(usd_cny=6.7)), {"reg": "AP2112K-3.3", "mcu": "STM32G030F6", "sense": "TMP102"})
+
+
 # -- review -------------------------------------------------------------------------------
 def claim(**kw):
     return {"title": "t", "severity": "serious", "confidence": "high", "refs": ["U1"], "nets": [], "mechanism": "m", "symptom": "s", "fix": "f",
@@ -149,6 +202,15 @@ def test_made_up_findings_never_reach_the_second_model(serve, paper):
     assert state == {"ghost part": "rejected", "ghost net": "rejected", "no evidence": "rejected", "false quote": "rejected", "real": "confirmed", "weak": "unproven"}
     assert sorted(sent) == ["real", "weak"] and [i.claim.title for i in r.blocking] == ["real"]
     assert {q["model"] for q in f.requests if task(q) == "review"} == {"deepseek-v4-pro"} and {q["model"] for q in f.requests if task(q) == "refute"} == {"qwen4-max"}
+
+
+def test_a_label_after_the_reference_does_not_cost_the_finding(serve, paper):
+    # The first real review wrote "U1 USBLC6-2SC6" and left words out of its quotation; all of it was thrown away.
+    ev = {"kind": "datasheet", "part": "U1 USBLC6-2SC6", "page": 2, "quote": "Absolute maximum ratings … may damage the device"}
+    good, bad = claim(title="label", refs=["U1 (USBLC6-2SC6)"], evidence=[ev]), claim(title="invented", evidence=[ev | {"quote": "Absolute maximum ratings … may be exceeded"}])
+    _, c = serve(lambda r: {"findings": [good, bad]} if task(r) == "review" else {"verdict": "confirmed", "reasoning": "r", "decisive_test": ""})
+    r = R.review(c, faults.board("usb_meter"), {"power": "p"})
+    assert {i.claim.title: i.status for i in r.items} == {"label": "confirmed", "invented": "rejected"} and r.items[0].claim.refs == ["U1"]
 
 
 def test_refuted_and_minor_findings_do_not_block(serve, paper):

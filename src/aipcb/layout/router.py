@@ -72,9 +72,10 @@ class Router:
         rim = (self.gx < m) | (self.gy < m) | (self.gx > self.w - m) | (self.gy > self.h - m)
         for l in LAYERS:
             keep = [Polygon(k["poly"]).buffer(0) for k in self.d["keepouts"] if l in k["layers"]] + [box(*a) for a in avoid]
-            zone = self._mask(keep, half) | rim
-            # hair of slack so that rounding to the grid never costs clearance
-            out.append(self._mask(self._items(net, l), half + self.clear + 0.005) | zone)
+            # A diagonal step passes a corner closer than either of its grid points does.
+            slack = lambda r: r - math.sqrt(max(0.0, r * r - self.step ** 2 / 2)) + 0.002
+            zone = self._mask(keep, half + slack(half)) | rim
+            out.append(self._mask(self._items(net, l), half + self.clear + slack(half + self.clear)) | zone)
         return out
 
     # -- search -------------------------------------------------------------------
@@ -112,7 +113,9 @@ class Router:
                 continue
             seen.add(c)
             if c in goals:
-                return self._finish(net, c, came, width, via)
+                # Tracks must end in the middle of a via, which need not lie on the grid.
+                exact = {(LAYERS.index(l), int(round(p["x"] / s)), int(round(p["y"] / s))): [p["x"], p["y"]] for p in start + goal if "d" in p for l in p["layers"]}
+                return self._finish(net, c, came, width, via, exact)
             if len(seen) > limit:
                 return None
             l, i, j = c
@@ -135,14 +138,15 @@ class Router:
                     heapq.heappush(heap, (g + vc + h(i, j), g + vc, n, -1))
         return None
 
-    def _finish(self, net, c, came, width, via) -> Route:
+    def _finish(self, net, c, came, width, via, exact=None) -> Route:
         path = [c]
         while c in came:
             c = came[c]
             path.append(c)
         path.reverse()
         s, out, i = self.step, Route(), 0
-        pos = lambda q: [round(q[1] * s, 3), round(q[2] * s, 3)]
+        ends = {q: exact[q] for q in (path[0], path[-1]) if exact and q in exact}
+        pos = lambda q: list(ends.get(q) or (round(q[1] * s, 3), round(q[2] * s, 3)))
         while i < len(path) - 1:
             a, b = path[i], path[i + 1]
             if a[0] != b[0]:
@@ -195,4 +199,62 @@ def stitching(dump: dict, width: float, height: float, net: str = "GND", pitch: 
         have.append((x, y))
         holes.append((x, y, via[1]))
         out.append({"op": "via", "net": net, "x": x, "y": y, "d": via[0], "hole": via[1]})
+    return out
+
+
+def bridges(dump: dict, width: float, height: float, net: str = "GND", via=(0.6, 0.3)) -> list[dict]:
+    """Vias, or failing that short tracks, that join separated pieces of a poured net to the largest one."""
+    nodes = [({l}, fill_shape(f), None) for l in LAYERS for f in dump["fills"][l] if f["net"] == net]
+    nodes += [(set(p["layers"]), Polygon(p["poly"]), p) for p in dump["pads"] if p["net"] == net]
+    nodes += [(set(LAYERS), Point(v["x"], v["y"]).buffer(v["d"] / 2), v | {"layers": list(LAYERS)}) for v in dump["vias"] if v["net"] == net]
+    nodes += [({t["layer"]}, LineString([t["a"], t["b"]]).buffer(t["w"] / 2), None) for t in dump["tracks"] if t["net"] == net]
+    root = list(range(len(nodes)))
+
+    def find(i):
+        while root[i] != i:
+            i = root[i]
+        return i
+    tree = shapely.STRtree([n[1] for n in nodes])
+    for i, (la, ga, _) in enumerate(nodes):
+        for j in tree.query(ga):
+            if j > i and la & nodes[j][0] and ga.intersects(nodes[j][1]):
+                root[find(int(j))] = find(i)
+    groups: dict[int, list] = {}
+    for i, n in enumerate(nodes):
+        groups.setdefault(find(i), []).append(n)
+    if len(groups) < 2:
+        return []
+    order = sorted(groups.values(), key=lambda g: -sum(n[1].area for n in g if n[2] is None))
+    main, out = order[0], []
+    holes = [(p["x"], p["y"], p["hole"]) for p in dump["pads"] + dump["vias"] if p["hole"]]
+    pads = shapely.union_all([Polygon(p["poly"]) for p in dump["pads"]])
+    ends = [q for t in dump["tracks"] if t["net"] == net for q in (t["a"], t["b"])]
+    copper = lambda g, l: shapely.union_all([n[1] for n in g if l in n[0] and n[2] is None])
+    for g in order[1:]:
+        if not any(n[2] for n in g):
+            continue  # copper that touches no pad is removed by the filler
+        spot = None
+        for a, b in (LAYERS, LAYERS[::-1]):
+            room = copper(g, a).intersection(copper(main, b)).buffer(-(via[0] / 2 + 0.05)).difference(pads.buffer(via[0] / 2 + 0.1))
+            if room.is_empty:
+                continue
+            x0, y0, x1, y1 = room.bounds
+            for x in np.arange(math.ceil(x0 * 10) / 10, x1 + 1e-9, 0.1):
+                for y in np.arange(math.ceil(y0 * 10) / 10, y1 + 1e-9, 0.1):
+                    if room.contains(Point(x, y)) and all(math.hypot(x - p, y - q) >= h / 2 + via[1] / 2 + 0.3 for p, q, h in holes) and all(math.hypot(x - p, y - q) >= via[0] / 2 + 0.05 for p, q in ends):
+                        spot = (round(float(x), 2), round(float(y), 2))
+                        break
+                if spot:
+                    break
+            if spot:
+                break
+        if spot:
+            out.append({"op": "via", "net": net, "x": spot[0], "y": spot[1], "d": via[0], "hole": via[1]})
+            holes.append((*spot, via[1]))
+        else:
+            got = Router(dump, width, height).route(net, [n[2] for n in g if n[2]], [n[2] for n in main if n[2]], 0.2)
+            if got is None:
+                return []  # cannot be mended here
+            out += got.ops()
+        main = main + g
     return out

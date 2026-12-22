@@ -113,6 +113,7 @@ def silkscreen(board, job):
     done = []
     for fp in sorted(board.GetFootprints(), key=lambda f: (-f.GetPadCount(), f.GetReference())):
         t = fp.Reference()
+        t.SetLayer(pcbnew.F_SilkS)
         t.SetTextSize(VECTOR2I(FromMM(1.0), FromMM(1.0)))
         t.SetTextThickness(FromMM(0.15))
         t.SetHorizJustify(pcbnew.GR_TEXT_H_ALIGN_CENTER)
@@ -236,11 +237,13 @@ def dump(job):
     """The whole board as plain geometry, in millimetres from its top-left corner."""
     board = pcbnew.LoadBoard(job["pcb"])
     layers = {"F.Cu": pcbnew.F_Cu, "B.Cu": pcbnew.B_Cu}
-    out = {"pads": [], "tracks": [], "vias": [], "fills": {"F.Cu": [], "B.Cu": []}, "keepouts": []}
+    out = {"pads": [], "tracks": [], "vias": [], "fills": {"F.Cu": [], "B.Cu": []}, "keepouts": [], "parts": {}}
     xy = lambda p: (round(ToMM(p.x) - ORIGIN[0], 4), round(ToMM(p.y) - ORIGIN[1], 4))
     zones = list(board.Zones())
     for fp in board.GetFootprints():
         zones += list(fp.Zones())
+        px, py = xy(fp.GetPosition())
+        out["parts"][fp.GetReference()] = {"x": px, "y": py, "rot": round(fp.GetOrientationDegrees()) % 360}
         for pad in fp.Pads():
             on = [n for n, l in layers.items() if pad.IsOnLayer(l)]
             if not on:
@@ -248,7 +251,7 @@ def dump(job):
             shape = pad.GetEffectivePolygon(layers[on[0]], pcbnew.ERROR_OUTSIDE)
             x, y = xy(pad.GetPosition())
             out["pads"].append({"ref": fp.GetReference(), "num": pad.GetNumber(), "net": pad.GetNetname(), "layers": on, "x": x, "y": y,
-                                "poly": _poly(shape.Outline(0)), "hole": round(ToMM(pad.GetDrillSize().x), 3)})
+                                "poly": _poly(shape.Outline(0)), "hole": round(ToMM(pad.GetDrillSize().x), 3), "spokes": round(pad.GetThermalSpokeAngle().AsDegrees()) % 90})
     for t in board.GetTracks():
         if t.GetClass() == "PCB_VIA":
             x, y = xy(t.GetPosition())
@@ -272,7 +275,11 @@ def dump(job):
 def edit(job):
     """Apply a list of small changes, then refill the pour."""
     board = pcbnew.LoadBoard(job["pcb"])
+    res = {}
     for op in job["ops"]:
+        if op["op"] == "silkscreen":  # find places for the references again after parts moved
+            res["hidden_references"], _ = silkscreen(board, op)
+            continue
         if op["op"] == "clear_net":
             for t in list(board.GetTracks()):
                 if t.GetNetname() == op["net"] and (not t.IsLocked() or op.get("locked")):
@@ -282,7 +289,13 @@ def edit(job):
             ends = {(pt(*op["a"]).x, pt(*op["a"]).y), (pt(*op["b"]).x, pt(*op["b"]).y)}
             near = lambda p: any(abs(p.x - x) < 200 and abs(p.y - y) < 200 for x, y in ends)
             for t in list(board.GetTracks()):
-                if t.GetClass() != "PCB_VIA" and t.GetNetname() == op["net"] and near(t.GetStart()) and near(t.GetEnd()):
+                if t.GetClass() != "PCB_VIA" and t.GetNetname() == op["net"] and op.get("layer", t.GetLayerName()) == t.GetLayerName() and near(t.GetStart()) and near(t.GetEnd()):
+                    board.Delete(t)
+            continue
+        if op["op"] == "delete_via":
+            at = pt(op["x"], op["y"])
+            for t in list(board.GetTracks()):
+                if t.GetClass() == "PCB_VIA" and t.GetNetname() == op["net"] and abs(t.GetPosition().x - at.x) < 200 and abs(t.GetPosition().y - at.y) < 200:
                     board.Delete(t)
             continue
         if op["op"] == "move":
@@ -319,7 +332,7 @@ def edit(job):
         pcbnew.ZONE_FILLER(board).Fill(board.Zones())
     board.BuildConnectivity()
     save(board, job["pcb"])
-    return {}
+    return res
 
 
 if __name__ == "__main__":

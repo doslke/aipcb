@@ -74,7 +74,7 @@ def critical(b: Board, dump: dict, w: float, h: float) -> list[dict]:
 
 
 def mend_spokes(run: Run, geo: dict) -> None:
-    """Pads whose thermal spokes are blocked get them turned by 45 degrees."""
+    """Pads whose thermal spokes are blocked get them turned by 45 degrees, or back."""
     rep = kicad.drc(run.pcb, run.work / "drc.json")
     ops = []
     dump = None
@@ -84,7 +84,7 @@ def mend_spokes(run: Run, geo: dict) -> None:
         dump = dump or kicad.worker("dump", geo, run.work)
         for i in v["items"]:
             x, y = i["pos"]["x"] - 50, i["pos"]["y"] - 50
-            ops += [{"op": "spokes", "ref": p["ref"], "num": p["num"], "angle": 45} for p in dump["pads"] if math.hypot(p["x"] - x, p["y"] - y) < 0.01 and p["net"] == GND]
+            ops += [{"op": "spokes", "ref": p["ref"], "num": p["num"], "angle": 0 if p["spokes"] == 45 else 45} for p in dump["pads"] if math.hypot(p["x"] - x, p["y"] - y) < 0.01 and p["net"] == GND]
     if ops:
         kicad.worker("edit", geo | {"ops": ops}, run.work)
 
@@ -201,6 +201,8 @@ def improve(at: Attempt, out: LayoutOutcome, model=None, rounds: int = 12) -> tu
     why = tune.with_model(w, model, rounds) if model else ""
     out.best.score = out.best.score | w.state.score | {"cost_before_tuning": first["cost"]}
     out.best.findings = w.state.findings
+    if w.hidden is not None:
+        out.best.hidden = w.hidden
     return w.steps, why
 
 

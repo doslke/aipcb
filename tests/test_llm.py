@@ -100,3 +100,23 @@ def test_records_hold_no_key_or_image(serve, tmp_path):
     assert "secret" not in everything and "base64" not in everything
     with pytest.raises(C.LLMError, match="cannot look"):
         c.ask("t", "review", "s", "q", Answer, images=[b"x"])
+
+
+def test_parallel_calls_share_one_limit(serve):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+
+    def slow(r):
+        time.sleep(0.2)
+        return {"name": "a", "size": 1}
+    f, c = serve(slow, limit_cny=0.4)  # each call sets aside about 0.36, so they must take turns
+
+    def go(i):
+        try:
+            return c.ask("t", "main", "s", f"q{i}", Answer)
+        except C.OverBudget:
+            return None
+    with ThreadPoolExecutor(6) as ex:
+        got = list(ex.map(go, range(6)))
+    assert c.spent <= 0.4 and abs(c.held) < 1e-9
+    assert sum(g is not None for g in got) == len(f.requests) < 6

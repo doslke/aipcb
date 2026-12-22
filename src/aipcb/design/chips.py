@@ -65,6 +65,7 @@ class Chip:
     rds_on: float = 0.0
     i_rating: float = 0.0
     v_rating: float = 0.0
+    humidity: bool = False  # sensor that also measures humidity
     hardware: bool = False  # connector or switch: a global minimum price does not apply
 
 
@@ -127,12 +128,12 @@ _ALL = [
          "Sensor_Humidity:Sensirion_DFN-8-1EP_2.5x2.5mm_P0.5mm_EP1.1x1.7mm",
          "SHT3x-DIS version 6 p6 (2.15-5.5 V), p7 (6 V, pins VDD+0.3 V), p8 (100 nF, R to VSS, nRESET may float, address pin)",
          abs_max={"VDD": 6}, supply={"VDD": (2.15, 5.5)}, io_max_rel=0.3, i_max=0.0015, caps=(Cap("VDD", 100 * N),),
-         need={"R": "low", "ADDR": "driven"}, i2c=("SDA", "SCL"), address={"low": 0x44, "high": 0x45}, address_pin="ADDR"),
+         need={"R": "low", "ADDR": "driven"}, i2c=("SDA", "SCL"), address={"low": 0x44, "high": 0x45}, address_pin="ADDR", humidity=True),
     Chip("SHT40", "sensor", (("SHT40-AD1B-R2", "Sensirion"), ("SHT40-AD1B-R3", "Sensirion")), "Sensor_Humidity:SHT4x",
          "Sensor_Humidity:Sensirion_DFN-4_1.5x1.5mm_P0.8mm_SHT4x_NoCentralPad",
          "SHT4x version 2 p1 (address 0x44), p7 (1.08-3.6 V, pull-up above 390 ohm), p8 (pins VDD+0.3 V)",
          abs_max={"VDD": 4.0}, supply={"VDD": (1.08, 3.6)}, io_max_rel=0.3, i_max=0.0005, caps=(Cap("VDD", 100 * N),),
-         i2c=("SDA", "SCL"), address={"": 0x44}),
+         i2c=("SDA", "SCL"), address={"": 0x44}, humidity=True),
     Chip("TMP102", "sensor", (("TMP102AIDRLR", "Texas"),), "Sensor_Temperature:TMP102xxDRL", "Package_TO_SOT_SMD:SOT-563",
          "TMP102 ZHCSIX4I p3 (pins), p4 (4 V), p5 (1.4-3.6 V, 10 uA), p11 (addresses), p20 (10 nF)",
          abs_max={"V+": 4}, supply={"V+": (1.4, 3.6)}, io_max=4.0, i_max=0.00001, caps=(Cap("V+", 10 * N),), need={"ADD0": "driven"},

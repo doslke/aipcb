@@ -195,6 +195,7 @@ def i2c_sensor(b: Block) -> None:
     b.cap("cdec", "vdd", c.caps[0].farad, next(iter(c.supply.values()))[1])
     b.join("sda", f"main.{c.i2c[0]}")
     b.join("scl", f"main.{c.i2c[1]}")
+    b.param("humidity", False)  # narrows the chips in compose.options
     level = b.param("address", "low")
     if level not in ("low", "high"):
         raise DesignError(f"{b.id}: address must be low or high")
@@ -241,10 +242,12 @@ def button(b: Block) -> None:
 
 
 def header(b: Block) -> None:
-    """Pin header. pins lists the signal on each pin; GND is connected for you."""
+    """Pin header. pins lists the signal on each pin and must include GND, which is connected for you."""
     names = b.param("pins")
     if not isinstance(names, list) or not 2 <= len(names) <= 6 or len(set(n for n in names if n != GND)) != len([n for n in names if n != GND]):
         raise DesignError(f"{b.id}: pins must list 2 to 6 different names")
+    if GND not in names:
+        raise DesignError(f"{b.id}: no GND pin; whatever is plugged in needs a common ground, so add \"GND\" to pins")
     part = b.chip(f"HDR-{len(names)}", "conn", "J")
     roles = b.param("roles", {})
     for k, n in enumerate(names, 1):

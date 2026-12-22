@@ -1,5 +1,6 @@
 """Placement, the local router and the layout rules, with damage each rule has to notice."""
 import copy
+import json
 import math
 import sys
 from pathlib import Path
@@ -22,9 +23,9 @@ import faults
 from shapely.geometry import LineString, Point, Polygon
 
 from aipcb import kicad
-from aipcb.layout import geometry, intent, rules
+from aipcb.layout import geometry, intent, rules, tune
 from aipcb.layout.place import Problem, board_size, place
-from aipcb.layout.router import Router, stitching
+from aipcb.layout.router import Router, bridges, stitching
 from aipcb.layout.run import classes, electrical, escapes, finish, layout
 
 
@@ -137,6 +138,20 @@ def test_router_respects_keepouts_and_avoid_areas():
     assert all(t["a"][1] < 3 or not 8 < t["a"][0] < 12 for t in r.tracks) and r.length > 16
 
 
+@pytest.mark.parametrize("width", [0.2, 0.3, 0.5])
+def test_diagonals_keep_clear_of_corners(width):
+    # Corners at many offsets from the grid, so that some fall between two grid points.
+    for k in range(12):
+        o = k * 0.017
+        block = [[5 + o, 0], [9, 0], [9, 5 + o / 2], [5 + o, 5 + o / 2]]
+        d = bare(pad("A", 4, 2), pad("A", 7, 7), {"ref": "Z", "num": "1", "net": "B", "layers": ["F.Cu"], "x": 7, "y": 2, "poly": block, "hole": 0})
+        r = Router(d, 12, 12).route("A", d["pads"][:1], d["pads"][1:2], width, via_cost=1e6)
+        assert clearance(r, d, "A") >= 0.15 - 1e-6
+        d = bare(*d["pads"][:2], keepouts=[{"layers": ["F.Cu"], "poly": block}])
+        r = Router(d, 12, 12).route("A", d["pads"][:1], d["pads"][1:2], width, via_cost=1e6)
+        assert all(LineString([t["a"], t["b"]]).distance(Polygon(block)) >= width / 2 - 1e-6 for t in r.tracks)
+
+
 def test_pads_beside_a_no_copper_area_get_a_way_out():
     p = pad("A", 5.7, 5, size=0.3)
     zone = {"layers": ["F.Cu"], "poly": [[4.25, 4.25], [5.55, 4.25], [5.55, 5.75], [4.25, 5.75]]}
@@ -154,6 +169,48 @@ def test_no_board_is_reported_when_parts_cannot_fit(tmp_path):
     out = layout(at, tmp_path, seeds=4, routed=2, rounds=1)
     assert not out.ok and finish(at, out, tmp_path) is None
     assert not (tmp_path / "production").exists()
+
+
+
+
+def joined(route, pads):
+    """Whether tracks and vias alone connect all pads, layer by layer."""
+    todo = [(t["layer"], tuple(t["a"]), tuple(t["b"])) for t in route.tracks]
+    vias = {(v["x"], v["y"]) for v in route.vias}
+    seen = {(l, (float(pads[0]["x"]), float(pads[0]["y"]))) for l in pads[0]["layers"]}
+    grown = True
+    while grown:
+        grown = False
+        for l, a, b in todo:
+            for q in list(seen):
+                hit = q[0] == l and LineString([a, b]).distance(Point(q[1])) < 1e-6
+                if hit and not {(l, a), (l, b)} <= seen:
+                    seen |= {(l, a), (l, b)}
+                    grown = True
+        for v in vias:
+            on = [l for l in ("F.Cu", "B.Cu") if (l, v) in seen or any(t[0] == l and LineString(t[1:]).distance(Point(v)) < 1e-6 and (l, t[1]) in seen for t in todo)]
+            if len(on) == 1:
+                seen |= {("F.Cu", v), ("B.Cu", v)}
+                grown = True
+    return all(any((l, (float(p["x"]), float(p["y"]))) in seen for l in p["layers"]) for p in pads)
+
+
+@pytest.mark.parametrize("back", [0.5, 1.0, 3.0])
+def test_a_point_on_the_way_does_not_replace_a_via(back):
+    # The model's first real proposal failed here: a way point was treated as copper on both layers.
+    d = bare(pad("A", 2, 5), pad("A", 18, 5), tracks=[wall(6, 0, 10), wall(14, 0, 10, "B.Cu")])
+    r = tune.connect(Router(d, 20, 10), "A", 0.2, points=[(10, 7)], back_cost=back)
+    assert r and joined(r, d["pads"]) and any(LineString([t["a"], t["b"]]).distance(Point(10, 7)) < 0.06 for t in r.tracks)
+
+
+def test_cut_off_ground_is_joined_again():
+    rect = lambda x0, y0, x1, y1: {"net": "GND", "outer": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "holes": []}
+    d = bare(pad("GND", 3, 5), pad("GND", 15, 5))
+    d["fills"] = {"F.Cu": [rect(1, 1, 6, 9), rect(8, 1, 19, 9)], "B.Cu": [rect(1, 1, 19, 9)]}
+    ops = bridges(d, 20, 10)  # neither front piece reaches the back yet
+    assert len(ops) == 2 and {o["op"] for o in ops} == {"via"} and sorted(o["x"] > 7 for o in ops) == [False, True]
+    d["vias"] = [{k: v for k, v in o.items() if k != "op"} for o in ops]
+    assert bridges(d, 20, 10) == []
 
 
 # -- a real board, then damage --------------------------------------------------------------
@@ -313,3 +370,39 @@ def test_stitching_keeps_clear(made):
         q = Point(v["x"], v["y"])
         assert all(q.distance(Polygon(p["poly"])) >= 0.4 - 1e-6 for p in d["pads"])
         assert all(q.distance(LineString([t["a"], t["b"]])) >= 0.3 + t["w"] / 2 for t in d["tracks"] if t["net"] != "GND")
+
+
+@pytest.fixture
+def bench(made, tmp_path):
+    import shutil
+    b, _, (w, h), run = made
+    shutil.copytree(run.pcb.parent, tmp_path / "b")
+    (tmp_path / "b" / "work" / "build.result.json").write_text(json.dumps(run.built), encoding="utf-8")
+    return tune.open_bench(b, tmp_path / "b", "dc_logger", w, h)
+
+
+def test_a_moved_part_lands_in_a_free_place(bench):
+    """The centre asked for is inside other parts; the program finds the nearest place that is not."""
+    ref = next(c.ref for c in bench.b.circuit.components if c.footprint.startswith("Resistor_SMD:R_0603"))
+    big = max(bench.b.chips, key=lambda r: sum((q[2] - q[0]) * (q[3] - q[1]) for q in bench.outline(r)))
+    x0, y0, x1, y1 = bench.outline(big)[0]
+    assert bench.settle(ref, (x0 + x1) / 2, (y0 + y1) / 2, 0, reach=0.3) is None
+    spot = bench.settle(ref, x0, (y0 + y1) / 2, 0, reach=8)
+    mine = bench.outline(ref, *spot, 0)
+    others = [r for c in bench.b.circuit.components if c.ref != ref for r in bench.outline(c.ref)]
+    assert not any(a < g and e < c and b < h and f < d for a, b, c, d in mine for e, f, g, h in others)
+
+
+def test_moves_leave_a_legal_board_or_none(bench):
+    """Turn small parts round. Whatever is kept passes every gate, whatever is not leaves the board as it was."""
+    small = [c.ref for c in bench.b.circuit.components if c.footprint.startswith(("Resistor_SMD:R_0603", "Capacitor_SMD:C_0603"))][:4]
+    legal = 0
+    for ref in small:
+        q = bench.outline(ref)[0]
+        before = bench.state.rank
+        ops, why = bench.relocate(ref, (q[0] + q[2]) / 2, (q[1] + q[3]) / 2, (bench.state.dump["parts"][ref]["rot"] + 180) % 360)
+        kept = bench.attempt("model", ref, ops, why)
+        legal += bench.steps[-1].after is not None
+        assert (bench.state.rank < before) == kept
+    assert legal >= 2, "\n".join(f"{s.what}: {s.note}" for s in bench.steps)
+    bench.measure()

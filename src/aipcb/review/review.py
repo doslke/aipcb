@@ -8,12 +8,14 @@ real evidence stops the board; the rest goes to the person as a list to check.
 from __future__ import annotations
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from shapely.geometry import LineString, Polygon
 
 from ..design.compose import GND
 from ..design.rules import RULES, Board
@@ -30,6 +32,8 @@ LAYOUT_TOPICS = {
     "layout": "Layout: current loops, sensitive tracks beside noisy ones, breaks in the ground under signals, heat reaching sensors, antenna surroundings, protection parts placed after what they should protect.",
     "use": "Use and assembly: connectors a cable cannot reach, buttons and LEDs hidden or blocked, missing pin-1 or polarity marks, no way to probe or debug, tall parts in the way.",
 }
+
+NO_SHEETS = {"use"}  # datasheets do not help here and are most of the cost
 
 RULE_TEXT = "\n".join(f"- {k}: {t}" for k, (t, _) in RULES.items())
 SYSTEM = f"""You review a small circuit board before it is ordered. It has already passed electrical rule checks, design rule checks and the rules listed below, so do not report what those cover unless you can show that a rule missed it.
@@ -134,6 +138,13 @@ def layout_text(l) -> str:
     for r in l.by_ref:
         x0, y0, x1, y1 = l.shape(r).bounds
         lines.append(f"- {r}: ({(x0 + x1) / 2:.1f}, {(y0 + y1) / 2:.1f}), {x1 - x0:.1f} x {y1 - y0:.1f}")
+    lines += ["", "Areas where a footprint forbids copper (for a radio module this is its antenna clearance), and what is in them:"]
+    for k in l.d["keepouts"]:
+        z = Polygon(k["poly"]).buffer(0)
+        x0, y0, x1, y1 = z.bounds
+        inside = sorted({p["ref"] for p in l.d["pads"] if set(p["layers"]) & set(k["layers"]) and Polygon(p["poly"]).buffer(-0.01).intersects(z)})
+        crossing = sorted({t["net"] for t in l.d["tracks"] if t["layer"] in k["layers"] and LineString([t["a"], t["b"]]).buffer(t["w"] / 2 - 0.01).intersects(z)})
+        lines.append(f"- ({x0:.1f}, {y0:.1f}) to ({x1:.1f}, {y1:.1f}) on {'/'.join(k['layers'])}: pads of {', '.join(inside) or 'no part'}; tracks of {', '.join(crossing) or 'no net'}")
     lines += ["", "Nets (length, widths, layers, signal vias, length without ground opposite):"]
     for n, ts in l.tracks.items():
         if n != GND:
@@ -166,6 +177,19 @@ def excerpts(b: Board, limit: int = 45000) -> tuple[str, dict[str, Path], list[s
     return "\n\n".join(text), files, missing
 
 
+def tidy(b: Board, c: Claim) -> None:
+    """Models write "U1 USBLC6-2SC6" where U1 is meant. A label must not cost a real finding."""
+    known = {x.ref for x in b.circuit.components}
+
+    def ref(s: str) -> str:
+        first = re.split(r"[\s.(:,/]", s.strip(), maxsplit=1)[0]
+        return s if s in known or first not in known else first
+    c.refs = list(dict.fromkeys(ref(r) for r in c.refs))
+    for e in c.evidence:
+        if e.part:
+            e.part = ref(e.part)
+
+
 def screen(b: Board, files: dict[str, Path], c: Claim) -> str | None:
     """Reason to throw a finding out without asking anyone, or None."""
     refs, nets = {x.ref for x in b.circuit.components}, set(b.nets)
@@ -190,11 +214,12 @@ def review(client: Client, b: Board, topics: dict[str, str], extra: str = "", wo
     out = Review()
     facts = design_text(b)
     quotes, files, out.no_sheet = excerpts(b)
-    material = f"DESIGN DATA\n{facts}\n\n{extra}\n\nDATASHEET EXCERPTS\n{quotes}"
+    facts = f"DESIGN DATA\n{facts}\n\n{extra}"
+    material = f"{facts}\n\nDATASHEET EXCERPTS\n{quotes}"
 
     def look(topic: str):
         try:
-            return topic, client.ask(f"review:{topic}", "review", SYSTEM, f"Topic for this pass.\n{topics[topic]}\n\n{material}", Claims).findings
+            return topic, client.ask(f"review:{topic}", "review", SYSTEM, f"Topic for this pass.\n{topics[topic]}\n\n{facts if topic in NO_SHEETS else material}", Claims).findings
         except LLMError as e:
             return topic, e
 
@@ -205,6 +230,7 @@ def review(client: Client, b: Board, topics: dict[str, str], extra: str = "", wo
             out.problems.append(f"{topic}: {got}")
             continue
         for c in got:
+            tidy(b, c)
             it = Item(topic, c)
             if why := screen(b, files, c):
                 it.status, it.why = "rejected", f"by program: {why}"
