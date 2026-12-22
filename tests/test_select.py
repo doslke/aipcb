@@ -89,6 +89,20 @@ def test_loss_and_minimum_charge(shop):
     assert select(request([slot("a", "R1")], boards=50), NOW).lines[0].billed == 60
 
 
+def test_repeated_questions_are_answered_from_memory_and_correctly(shop, monkeypatch):
+    fixed = tuple(part(k, usd=0.1 * k, stock=10 ** k) for k in range(1, 8))
+    monkeypatch.setattr(engine, "load", lambda c: fixed)
+    monkeypatch.setattr(engine, "_seen", {})
+    work = []
+    real = engine._examine
+    monkeypatch.setattr(engine, "_examine", lambda *a: work.append(1) or real(*a))
+    names = lambda boards=1, **price: [p.lcsc for p in engine.examine(request([slot("a", "R1")], boards=boards, price=price or None), engine.Slot(**slot("a", "R1"))).candidates]
+    first = names()
+    engine.examine(request([slot("a", "R1")]), engine.Slot(**slot("other", "R9"))).candidates.clear()  # a caller may change what it gets
+    assert names() == first and len(work) == 1
+    assert names(boards=5000) != first and names(per_part={"max": 0.35}) == [1, 2, 3] and len(work) == 3  # quantity and price are part of the question
+
+
 def test_price_scopes(shop):
     shop["resistor"], shop["ldo"] = (part(1, 0.01),), (part(2, 0.5, cat="ldo"), part(3, 4.0, cat="ldo"))
     both = [slot("r", "R1"), slot("u", "U1", "ldo")]

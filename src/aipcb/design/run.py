@@ -12,7 +12,7 @@ from ..pipeline import GateFailed, Run
 from ..select import report as parts_report
 from ..select.engine import Result, select
 from .compose import Assembly, DesignError, DesignSpec, compose, options, variants
-from .rules import RULES, Board, Finding, check
+from .rules import RULES, WORTH_AVOIDING, Board, Finding, check
 
 MAX_VARIANTS = 200
 
@@ -34,6 +34,11 @@ class Attempt:
     @property
     def ok(self) -> bool:
         return not self.problem and not self.errors
+
+    @property
+    def rank(self) -> tuple:
+        """Cheapest first, but a design free of the faults worth paying to avoid comes before one that has them."""
+        return sum(f.rule in WORTH_AVOIDING for f in self.findings), round(self.cost, 4), len(self.findings), str(self.choice)
 
 
 def evaluate(spec: DesignSpec, choice: dict[str, str]) -> Attempt:
@@ -71,6 +76,17 @@ class Outcome:
     def ok(self) -> bool:
         return self.best is not None and not self.gate_error
 
+    def remarks(self) -> list[str]:
+        """Warnings on the chosen design, and what it would cost to be rid of them."""
+        if not self.best or not self.best.findings:
+            return []
+        out = [f"{f.rule} {f.message}. {f.fix}" for f in self.best.findings]
+        better = min((a for a in self.attempts if a.ok and len(a.findings) < len(self.best.findings)), key=lambda a: (len(a.findings), a.cost), default=None)
+        if better:
+            other = ", ".join(v for k, v in better.choice.items() if v != self.best.choice.get(k))
+            out.append(f"With {other} instead there would be {len(better.findings)} warnings, for ¥{better.cost - self.best.cost:.2f} more per board")
+        return out
+
 
 def design(spec: DesignSpec, folder: Path) -> Outcome:
     count = 1
@@ -79,12 +95,19 @@ def design(spec: DesignSpec, folder: Path) -> Outcome:
     if count > MAX_VARIANTS:
         raise DesignError(f"{count} chip combinations to try; fix some with a chip parameter (limit {MAX_VARIANTS})")
     attempts = [evaluate(spec, c) for c in variants(spec)]
-    good = sorted((a for a in attempts if a.ok), key=lambda a: (round(a.cost, 4), len(a.findings), str(a.choice)))
+    good = sorted((a for a in attempts if a.ok), key=lambda a: a.rank)
     out = Outcome(spec, attempts, good[0] if good else None)
     folder.mkdir(parents=True, exist_ok=True)
     for old in (f"{spec.name}.kicad_sch", f"{spec.name}.kicad_pro", f"{spec.name}.kicad_pcb", "selection.md", "selection.json"):
         (folder / old).unlink(missing_ok=True)  # a failed run must not leave an older schematic behind
     shutil.rmtree(folder / "production", ignore_errors=True)
+    try:  # the same request can come back under another name; its old board must not lie beside the new one
+        before = json.loads((folder / "design.json").read_text(encoding="utf-8"))["name"]
+    except (OSError, ValueError, KeyError):
+        before = None
+    if before and before != spec.name:
+        for end in ("sch", "pro", "pcb", "prl"):
+            (folder / f"{before}.kicad_{end}").unlink(missing_ok=True)
     gates = []
     if out.best:
         parts_report.write(out.best.assembly.request, out.best.result, folder)
@@ -114,10 +137,10 @@ def _write(out: Outcome, gates, folder: Path) -> None:
         md += [f"Stopped: {out.gate_error}", ""]
     md += ["## Combinations tried", "", "| Combination | Parts ¥ | Result |", "|---|---|---|"]
     for a in sorted(out.attempts, key=lambda a: (not a.ok, a.cost or 1e9)):
-        why = a.problem or "<br>".join(f"{f.rule} {f.message}" for f in a.errors) or ("chosen" if a is out.best else "valid, costs more")
+        why = a.problem or "<br>".join(f"{f.rule} {f.message}" for f in a.errors) or ("chosen" if a is out.best else "valid, but " + "; ".join(f.message for f in a.findings if f.rule in WORTH_AVOIDING) if any(f.rule in WORTH_AVOIDING for f in a.findings) else "valid, costs more")
         md.append(f"| {', '.join(a.choice.values()) or 'only one'} | {'-' if a.cost is None else f'{a.cost:.2f}'} | {why} |")
     if out.best and out.best.findings:
-        md += ["", "## Warnings on the chosen design", ""] + [f"- {f.rule} {f.message}. {f.fix}" for f in out.best.findings]
+        md += ["", "## Warnings on the chosen design", ""] + [f"- {x}" for x in out.remarks()]
     md += ["", "## Checks applied", "", "KiCad ERC, netlist read-back, and:", ""] + [f"- {k}: {t}" for k, (t, _) in RULES.items()]
     if out.best:
         md += ["", "## Datasheet facts used", ""] + [f"- {r}: {c.source}" for r, c in out.best.assembly.chips.items()]

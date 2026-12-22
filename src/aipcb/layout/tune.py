@@ -93,6 +93,7 @@ class Workbench:
                 gone, lost = [], []
                 prune(now, sorted({t["net"] for t in now["tracks"]} - {GND}), gone, lost)
                 mend = [{"op": "delete_track", "net": t["net"], "layer": t["layer"], "a": t["a"], "b": t["b"]} for t in gone] + [{"op": "delete_via", "net": v["net"], "x": v["x"], "y": v["y"]} for v in lost]
+                mend += split_at_joints(dict(now, tracks=[t for t in now["tracks"] if t not in gone]))
                 if mend := mend + bridges(now, self.width, self.height, stuck=self.stuck):
                     kicad.worker("edit", self.geo | {"ops": mend}, self.run.work)
                 mend_spokes(self.run, self.geo)
@@ -310,6 +311,20 @@ class Workbench:
                 out += [{"op": "delete_via", "net": v["net"], "x": v["x"], "y": v["y"]} for v in lost + dead_vias]
                 return out + move + out_ways + best[1], f"placed at ({x}, {y})"
         return None, f"{stuck} could not be laid again with {ref} there"
+
+
+def split_at_joints(d: dict) -> list[dict]:
+    """Where a track ends on the middle of another one, cut that one in two. KiCad takes the end for a loose one otherwise."""
+    ops = []
+    ends = [(t["net"], t["layer"], tuple(e)) for t in d["tracks"] for e in (t["a"], t["b"])]
+    for t in d["tracks"]:
+        line = LineString([t["a"], t["b"]])
+        cuts = {e for n, l, e in ends if n == t["net"] and l == t["layer"] and math.dist(e, t["a"]) > 0.02 and math.dist(e, t["b"]) > 0.02 and line.distance(ShapelyPoint(e)) < 0.005}
+        if cuts and not t["locked"]:
+            stops = [tuple(t["a"]), *sorted(cuts, key=lambda e: math.dist(e, t["a"])), tuple(t["b"])]
+            ops.append({"op": "delete_track", "net": t["net"], "layer": t["layer"], "a": t["a"], "b": t["b"]})
+            ops += [{"op": "track", "net": t["net"], "layer": t["layer"], "a": list(p), "b": list(q), "w": t["w"], "locked": False} for p, q in zip(stops, stops[1:])]
+    return ops
 
 
 def prune(d: dict, nets: list[str], gone: list[dict], lost: list[dict]) -> None:
@@ -563,6 +578,7 @@ def with_model(w: Workbench, client: Client, rounds: int = 12, patience: int = 4
                 + ("\n".join(f"- {f.rule} {f.message}" for f in w.state.findings) or "none")
                 + "\n\nNets, worst first (length, shortest possible, signal vias, mm without ground):\n"
                 + "\n".join(f"{r['net']}: {r['length']} / {r['shortest']} mm, {r['vias']} vias, {r['no_ground']} mm{' (locked)' if r['locked'] else ''}" for r in net_table(w)[:16])
+                + ("\n\nThe user wants these parts on these sides, keep them there: " + ", ".join(f"{r} {s}" for r, s in w.b.sides.items()) if w.b.sides else "")
                 + "\n\nParts:\n" + "\n".join(parts) + "\n\nTried so far:\n" + ("\n".join(past) or "nothing"))
         pics = [picture.draw(d, w.width, w.height, l) for l in LAYERS]
         try:

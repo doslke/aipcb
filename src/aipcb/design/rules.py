@@ -19,6 +19,7 @@ from ..select.units import fmt
 from .chips import Chip
 from .compose import GND, Assembly, Source
 
+WORTH_AVOIDING = {"ER36"}  # warnings for which a dearer design is chosen when there is one
 MARGIN = 1.3  # spare supply current asked for
 TJ_MARGIN = 25.0
 
@@ -684,6 +685,26 @@ def plug_in(b: Board):
                 if b.net(r, pin) in path and peak > limit >= s.vmax:
                     out.append(_err("ER35", [r], [b.net(r, pin)], f"plugging in a live {s.what} cable can push {r} pin {pin} to about {peak:.1f} V, its limit is {limit:g} V "
                                     f"(1 m of cable, {fmt(direct, 'F')} of ceramic capacitor)", "add a capacitor of several times that size in series with about 1 ohm"))
+    return out
+
+
+@rule("ER36", "surge clamp against what it protects")
+def clamp_level(b: Board):
+    """A clamp rated for the supply may still let more through than the chip behind it takes.
+
+    A warning, because the figure is for the clamp's full surge current and at 24 V no chip in the library is clear of it;
+    but designs without it are preferred. USB is left out: its supply is regulated and ER35 covers plugging in.
+    """
+    out = []
+    for n, s in b.sources.items():
+        if s.what.startswith("USB"):
+            continue
+        path = _behind(b, n)
+        clamps = [(b.val(q, "vclamp"), q) for m in path for q in b.on(m, "tvs") if b.across(q, m) == GND and b.val(q, "vclamp")]
+        for v, q in sorted(clamps)[:1]:
+            weak = {r: c.abs_max[p] for r, c in b.chips.items() for p in c.abs_max if b.net(r, p) in path and c.abs_max[p] < v}
+            for r, limit in sorted(weak.items()):
+                out.append(_err("ER36", [q, r], [n], f"in a full surge {q} lets up to {v:g} V through, {r} takes {limit:g} V", "choose a chip with a higher input rating if the supply cable is long or shared with motors or relays", "warn"))
     return out
 
 

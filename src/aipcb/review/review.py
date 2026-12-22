@@ -172,6 +172,9 @@ def net_facts(b: Board) -> str:
         kind = lambda r: b.chips[r].kind if r in b.chips else b.kinds.get(r)
         bits += [f"{r} ({kind(r)})" for r in b.on(n) if kind(r) not in (None, "resistor", "mlcc", "tantalum", "mcu", "sensor", "ldo", "buck")]
         pins = [f"{r}.{b.names[r, k] or k}" for r, k in sorted(b.nets[n]) if r in b.chips and b.chips[r].kind in ("mcu", "sensor", "ldo", "buck")]
+        levels = {"high": "must be high at power-up", "low": "must be low at power-up", "not_low": "must not be low at power-up", "high_or_open": "high or open at power-up", "driven": "must not float"}
+        rules = [f"{r}.{p} {levels.get(w, w)}" for r, c in b.chips.items() for p, w in c.need.items() if b.net(r, p) == n]
+        pins += [f"(from the datasheet: {', '.join(rules)})"] if rules else []
         text = f"- {n}: pins {', '.join(pins) or 'of no chip'}; parts {', '.join(bits) or 'none'}"
         if pull:
             g = sum(1 / r for _, r in pull)
@@ -241,17 +244,21 @@ def excerpts(b: Board, limit: int = 45000) -> tuple[str, dict[str, Path], list[s
 
 
 def tidy(b: Board, c: Claim) -> None:
-    """Models write "U1 USBLC6-2SC6" where U1 is meant. A label must not cost a real finding."""
+    """Models write "U1 USBLC6-2SC6", or a whole sentence, where U1 is meant. That must not cost a real finding."""
     known = {x.ref for x in b.circuit.components}
     by_mpn = {p.mpn: r for r, p in b.parts.items() if r in b.chips}
 
-    def ref(s: str) -> str:
-        first = re.split(r"[\s.(:,/]", s.strip(), maxsplit=1)[0]
-        return s if s in known else first if first in known else by_mpn.get(s.strip(), s)
-    c.refs = list(dict.fromkeys(ref(r) for r in c.refs))
+    def named(text: str, names) -> list[str]:
+        """The known names in a piece of text; the text itself when there are none, so that inventions stay visible."""
+        if text in names:
+            return [text]
+        found = [n for n in names if re.search(rf"(?<![\w+]){re.escape(n)}(?![\w])", text)]
+        return sorted(found) or [by_mpn[text.strip()]] if text.strip() in by_mpn or found else [text]
+    c.refs = list(dict.fromkeys(r for x in c.refs for r in named(x, known)))
+    c.nets = list(dict.fromkeys(n for x in c.nets for n in named(x, set(b.nets))))
     for e in c.evidence:
         if e.part:
-            e.part = ref(e.part)
+            e.part = named(e.part, known)[0]
 
 
 def screen(b: Board, files: dict[str, Path], c: Claim) -> str | None:

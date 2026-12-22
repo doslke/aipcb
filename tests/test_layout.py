@@ -246,6 +246,16 @@ def test_a_way_point_on_top_of_something_is_moved_aside():
     assert all(LineString([t["a"], t["b"]]).buffer(0.1).distance(Point(6, 8).buffer(0.3)) >= 0.15 - 1e-6 for t in r.tracks)
 
 
+def test_a_track_is_cut_where_another_joins_it():
+    t = lambda a, b, **k: {"net": "A", "layer": "F.Cu", "a": a, "b": b, "w": 0.3, "locked": False} | k
+    long, joint = t([2, 5], [18, 5]), t([10, 5], [10, 8])
+    ops = tune.split_at_joints(bare(tracks=[long, joint, t([6, 5], [6, 2]), t([12, 5], [12, 8], net="B"), t([14, 5], [14, 8], layer="B.Cu")]))
+    new = [o for o in ops if o["op"] == "track"]
+    assert [o["a"] for o in ops if o["op"] == "delete_track"] == [[2, 5]]
+    assert [(o["a"], o["b"]) for o in new] == [([2, 5], [6, 5]), ([6, 5], [10, 5]), ([10, 5], [18, 5])] and {o["w"] for o in new} == {0.3}
+    assert tune.split_at_joints(bare(tracks=[long | {"locked": True}, joint])) == []
+
+
 def test_loose_pieces_are_trimmed():
     t = lambda a, b, **k: {"net": "A", "layer": "F.Cu", "a": a, "b": b, "w": 0.2, "locked": False} | k
     good = [t([2, 5], [10, 5]), t([10, 5], [18, 5])]

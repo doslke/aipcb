@@ -211,8 +211,22 @@ def _blockers(parts: tuple[Part, ...], fs: list[Filter]) -> list[str]:
     return ["no combination of up to three relaxed limits gives a match"]
 
 
+_seen: dict[tuple, tuple] = {}  # design variants differ in one or two slots; the others need no second look
+
+
 def examine(req: Request, s: Slot) -> SlotReport:
     parts = load(s.category)
+    key = (s.model_dump_json(exclude={"id", "refs"}), len(s.refs), req.boards, req.costs.usd_cny, req.price.model_dump_json(exclude={"bom_max"}))
+    hit = _seen.get(key)
+    if hit is None or hit[0] is not parts:
+        if len(_seen) > 500:
+            _seen.clear()
+        hit = _seen[key] = (parts, _examine(req, s, parts))
+    old = hit[1]
+    return SlotReport(s, list(old.funnel), list(old.candidates), list(old.blockers))
+
+
+def _examine(req: Request, s: Slot, parts: tuple[Part, ...]) -> SlotReport:
     fs = filters(req, s)
     rep = SlotReport(s, [("in catalogue", len(parts))])
     left = parts

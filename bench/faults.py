@@ -191,6 +191,7 @@ FAULTS = [
     Fault("no damping at the USB input", S, "ER35", _r(S, "usb.rdamp", remove)),
     Fault("damping resistor 100 ohm: too large to work", S, "ER35", _r(S, "usb.rdamp", lambda b, r: tweak(b, r, resistance=100.0))),
     Fault("damping capacitor too small", S, "ER35", _r(S, "usb.cdamp", lambda b, r: tweak(b, r, capacitance=100e-9))),
+    Fault("surge clamp far above the converter's limit", "gateway", "ER36", _r("gateway", "power.tvs", lambda b, r: tweak(b, r, vclamp=45.0))),
     Fault("surge clamp missing", D, "ER31", _r(D, "input.tvs", remove)),
     Fault("no reverse-polarity protection", D, "ER32", lambda b: (lambda r: (remove(b, r), next(n for n in b.circuit.nets if n.name == "VIN").pins.extend(["F1.2"]), b.circuit.no_connects.remove("F1.2")))(by_role(b, D, "input.diode"))),
     Fault("FET gate above its limit", "pmos", "ER33", lambda b: _src(b, vmax=14)),

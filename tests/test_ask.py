@@ -218,6 +218,16 @@ def test_a_label_after_the_reference_does_not_cost_the_finding(serve, paper):
     assert {i.claim.title: i.status for i in r.items} == {"label": "confirmed", "invented": "rejected"} and r.items[0].claim.refs == ["U1"]
 
 
+def test_a_sentence_in_place_of_a_reference_is_read(serve, paper):
+    """A serious finding was once dropped unseen because its list of parts held "FB is pin 1 of U1; 3V3 net includes L1.2"."""
+    good = claim(title="prose", refs=["FB is pin 1 of U1; the net includes C1.2"], nets=["the +3V3 rail"])
+    bad = claim(title="invented", refs=["FB is pin 1 of U77"])
+    _, c = serve(lambda r: {"findings": [good, bad]} if task(r) == "review" else {"verdict": "confirmed", "reasoning": "r", "decisive_test": ""})
+    r = R.review(c, faults.board("usb_meter"), {"power": "p"})
+    assert {i.claim.title: i.status for i in r.items} == {"prose": "confirmed", "invented": "rejected"}
+    assert r.items[0].claim.refs == ["C1", "U1"] and r.items[0].claim.nets == ["+3V3"]
+
+
 def test_a_bad_quote_is_struck_out_but_the_finding_goes_on(serve, paper):
     ev = {"kind": "datasheet", "part": "U1", "page": 2, "quote": "Absolute Maximum Ratings: Supply Voltage 6.5 V"}  # heading and value joined
     sent = []
@@ -264,6 +274,17 @@ def test_small_change_counts_as_money():
     ask = REQUEST + "电阻每个不超过 2 毛钱"
     assert not A.check_coverage(d, ask, None) and not A.check_evidence(d, ask)
     assert "names a price of 0.2" in A.check_coverage(A.Draft.model_validate(draft()), ask, None)[0]
+
+
+def test_different_places_must_reach_the_layout():
+    ask = "I need a board that reads temperature at two different places."
+    two = draft(boards=5, price_bom_max=None, evidence=[])
+    two["blocks"].append({"id": "sense2", "module": "i2c_sensor", "params": NONE | {"chip": "TMP102", "address": "high", "pullups": False, "humidity": False}, "why": "x"})
+    look = lambda text, **k: A.check_coverage(A.Draft.model_validate(two | k), text, None)
+    side = lambda a, b: [{"block": "sense", "side": a}, {"block": "sense2", "side": b}]
+    assert "different places" in look(ask)[0] and "different places" in look(ask, sides=side("left", "left"))[0]
+    assert look(ask, sides=side("left", "right")) == [] and look("两个温度传感器", sides=[]) == []
+    assert "different places" in look("两个温度传感器分别放在板子两边")[0]
 
 
 def test_price_limit_for_one_kind_of_part():

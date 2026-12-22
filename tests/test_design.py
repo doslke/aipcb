@@ -29,6 +29,7 @@ from aipcb.pipeline import Run
 from aipcb.select.mapping import footprint_pads
 
 GOOD = ["sensor_node", "dc_logger", "usb_meter", "gateway", "pmos", "ams"]
+TRUE_WARNINGS = {"dc_logger": ["ER36"]}  # its converter takes 19 V, the clamp lets 26 V through in a full surge
 
 
 def spec_of(name, **change):
@@ -39,7 +40,8 @@ def spec_of(name, **change):
 
 @pytest.mark.parametrize("name", GOOD)
 def test_good_boards_raise_nothing(name):
-    assert [f.message for f in check(faults.board(name))] == []
+    got = check(faults.board(name))
+    assert [f.rule for f in got] == TRUE_WARNINGS.get(name, []) and all(f.severity == "warn" for f in got), got
 
 
 @pytest.mark.parametrize("fault", faults.FAULTS, ids=lambda f: f.name)
@@ -51,12 +53,39 @@ def test_faults_do_not_leak_between_boards():
     for f in faults.FAULTS:
         faults.run(f)
     for name in GOOD:
-        assert check(faults.board(name)) == []
+        assert [f.rule for f in check(faults.board(name))] == TRUE_WARNINGS.get(name, [])
 
 
 def test_every_rule_has_a_fault_that_triggers_it():
     untested = set(RULES) - {f.rule for f in faults.FAULTS}
     assert untested == {"ER50"}  # covered below
+
+
+def test_a_clamp_that_cannot_protect_is_avoided_when_possible(tmp_path):
+    """The model review confirmed this fault on one board and missed it on two others with the same parts."""
+    spec = spec_of("dc_logger")
+    params = {b["id"]: b.setdefault("params", {}) for b in spec["blocks"]}
+    params["input"]["chip"], params["mcu"]["chip"] = "schottky", "STM32F103C8"  # only the converter is left open
+    out = design(DesignSpec(**spec), tmp_path)
+    assert {a.choice["conv"] for a in out.attempts} == {"AP63203", "TPS563201"}
+    cheap = min((a for a in out.attempts if a.ok), key=lambda a: a.cost)
+    assert out.ok and cheap.choice["conv"] == "TPS563201" and out.best.choice["conv"] == "AP63203" and not out.remarks()
+    assert "valid, but in a full surge" in (tmp_path / "design.md").read_text(encoding="utf-8")
+    params["conv"]["chip"] = "TPS563201"  # the user insists
+    out = design(DesignSpec(**spec), tmp_path)
+    assert out.ok and "ER36" in out.remarks()[0]
+
+
+def test_a_new_name_clears_the_old_board_away(tmp_path):
+    """An old board under another name was once checked in place of the new one."""
+    (tmp_path / "design.json").write_text(json.dumps({"name": "older"}), encoding="utf-8")
+    for f in ("older.kicad_pcb", "older.kicad_sch", "mine.kicad_pcb", "notes.txt"):
+        (tmp_path / f).write_text("x", encoding="utf-8")
+    spec = spec_of("sensor_node")
+    params = {b["id"]: b.setdefault("params", {}) for b in spec["blocks"]}
+    params["reg"]["chip"], params["sense"]["chip"] = "AP2112K-3.3", "TMP102"
+    assert design(DesignSpec(**spec), tmp_path).ok
+    assert not list(tmp_path.glob("older.*")) and (tmp_path / "mine.kicad_pcb").exists() and (tmp_path / "notes.txt").exists()
 
 
 def test_unknown_regulator_output_is_reported():

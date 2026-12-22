@@ -120,6 +120,8 @@ def _design(p: Plan, text: str, folder: Path) -> Outcome:
         print(f"circuit: {', '.join(res.best.choice.values()) or 'one combination'}, parts ¥{res.best.cost:.2f} per board")
     for x in p.draft.assumptions:
         print(f"  assumed: {x}")
+    for x in res.remarks():
+        print(f"  warning: {x}")
     return res
 
 

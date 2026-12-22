@@ -249,6 +249,9 @@ DEFAULT_BOARDS, DEFAULT_AMBIENT = 5, 45
 ONE_PART = re.compile(r"[每单]\s*(?:个|颗|种|只|件)|单价|(?:each|per|single)\s+(?:part|component)", re.I)
 
 
+APART = re.compile(r"两边|两侧|两端|两头|不同(?:的)?(?:位置|地方)|分别放|(?:two|2|different|separate|opposite)\s+(?:different\s+)?(?:places|spots|locations|positions|sides|ends)", re.I)
+
+
 def check_coverage(d: Draft, request: str, best: Attempt | None) -> list[str]:
     """Things the user said that must not get lost between the words and the design."""
     out = []
@@ -264,6 +267,10 @@ def check_coverage(d: Draft, request: str, best: Attempt | None) -> list[str]:
         out.append(f"ambient_max = {d.ambient_max:g} is below the default {DEFAULT_AMBIENT} C without the user saying so")
     if HUMIDITY.search(request) and not NO_HUMIDITY.search(request) and not any(b.module == "i2c_sensor" and b.params.humidity for b in d.blocks):
         out.append("the request asks for humidity but no i2c_sensor has humidity set to true")
+    sensors = [b.id for b in d.blocks if b.module == "i2c_sensor"]
+    placed = {s.block: s.side for s in d.sides}
+    if APART.search(request) and len(sensors) > 1 and len({placed.get(x) for x in sensors} - {None}) < 2:
+        out.append(f"the request wants the sensors at different places, but sides does not put {' and '.join(sensors)} on different sides of the board. Saying so in assumptions places nothing")
     if d.price_part_max is not None and d.price_bom_max is None and best and best.cost > d.price_part_max and not ONE_PART.search(request):
         out.append(f"price_part_max = {d.price_part_max:g} limits each component, yet the whole board costs {best.cost:.2f}. The request does not say the limit is per component. "
                    "If it is about one board, set price_bom_max instead and price_part_max to null. If it is truly unclear, keep it and ask in questions")
@@ -277,7 +284,7 @@ def judge(spec: DesignSpec) -> tuple[list[Attempt], Attempt | None]:
     if count > MAX_VARIANTS:
         raise DesignError(f"{count} chip combinations are too many to try; fix some chips")
     at = [evaluate(spec, c) for c in variants(spec)]
-    good = sorted((a for a in at if a.ok), key=lambda a: (round(a.cost, 4), str(a.choice)))
+    good = sorted((a for a in at if a.ok), key=lambda a: a.rank)
     return at, good[0] if good else None
 
 
