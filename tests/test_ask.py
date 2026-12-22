@@ -50,6 +50,11 @@ def nets(d, **change):
     return d | {"nets": [{"name": n["name"], "ports": change.get(n["name"].replace("+", ""), n["ports"])} for n in d["nets"]]}
 
 
+def walked(r):
+    want = re.search(r"exactly these nets: (.*)", r["messages"][1]["content"])[1].split(", ")
+    return {"nets": [{"net": n, "purpose": "p", "effect": "fine", "sound": True} for n in want], "findings": []}
+
+
 def task(r):
     s = r["messages"][0]["content"]
     return "architect" if s.startswith("You design small") else "tune" if s.startswith("You improve a finished") else "review" if s.startswith("You review") else "refute"
@@ -213,6 +218,21 @@ def test_a_label_after_the_reference_does_not_cost_the_finding(serve, paper):
     assert {i.claim.title: i.status for i in r.items} == {"label": "confirmed", "invented": "rejected"} and r.items[0].claim.refs == ["U1"]
 
 
+def test_a_bad_quote_is_struck_out_but_the_finding_goes_on(serve, paper):
+    ev = {"kind": "datasheet", "part": "U1", "page": 2, "quote": "Absolute Maximum Ratings: Supply Voltage 6.5 V"}  # heading and value joined
+    sent = []
+
+    def answers(r):
+        if task(r) == "review":
+            return {"findings": [claim(title="stands", evidence=[ev, {"kind": "design", "part": None, "page": None, "quote": "D1 clamps at 10.5 V"}])]}
+        sent.append(r["messages"][1]["content"])
+        return {"verdict": "confirmed", "reasoning": "r", "decisive_test": ""}
+    _, c = serve(answers)
+    r = R.review(c, faults.board("usb_meter"), {"power": "p"})
+    assert [i.status for i in r.items] == ["confirmed"] and [e.kind for e in r.items[0].claim.evidence] == ["design"]
+    assert "struck out" in sent[0] and "do not rely" in sent[0]
+
+
 def test_refuted_and_minor_findings_do_not_block(serve, paper):
     verdicts = {"a": "refuted", "b": "confirmed", "c": "uncertain"}
 
@@ -233,6 +253,41 @@ def test_failed_topic_makes_the_review_incomplete(serve, paper, tmp_path):
     assert "not complete" in (tmp_path / "x.md").read_text(encoding="utf-8")
 
 
+def test_net_figures_are_right():
+    import review_sense
+    b = faults.board("sensor_node")
+    review_sense.plant(b)
+    faults.add_resistor(b, 10e3, "MCU_EN", "GND")
+    b.refresh()
+    t = R.net_facts(b)
+    line = lambda n: next(l for l in t.splitlines() if l.startswith(f"- {n}:"))
+    assert "100nF to ground" in line("USB_DP") and "no resistor sets its level" in line("USB_DP")
+    assert "time constant 470us" in line("SCL") and "in series to SDA" in line("SCL")
+    assert "at rest 1.65 V through 5kohm" in line("MCU_EN")
+    assert {l[2:].partition(":")[0] for l in t.splitlines()[1:]} == set(R.signals(b))
+
+
+def test_every_net_must_be_answered(serve, paper):
+    b = faults.board("usb_meter")
+    names = R.signals(b)
+    asked = []
+
+    def answers(r):
+        if task(r) != "review":
+            return {"verdict": "confirmed", "reasoning": "r", "decisive_test": ""}
+        want = re.search(r"exactly these nets: (.*)", r["messages"][1]["content"])[1].split(", ")
+        asked.append(want)
+        give = want[:-2] if len(asked) == 1 else want  # the first answer skips two nets
+        return {"nets": [{"net": n, "purpose": "p", "effect": "loaded too much", "sound": n != names[0]} for n in give], "findings": []}
+    _, c = serve(answers)
+    r = R.review(c, b, {"nets": "n"})
+    assert asked == [names, names[-2:]] and r.complete
+    assert [(i.claim.nets, i.status) for i in r.items] == [([names[0]], "confirmed")]  # unsound without a finding still counts
+    _, c = serve(lambda r: {"nets": [], "findings": []})
+    r = R.review(c, faults.board("sensor_node"), {"nets": "n"})
+    assert not r.complete and "no answer for" in r.problems[0]
+
+
 def test_reviewer_is_not_told_the_reasons():
     t = R.design_text(faults.board("usb_meter"))
     assert "U1" in t and "+3V3" in t and "chosen" not in t and "why" not in t
@@ -249,6 +304,8 @@ def test_ask_end_to_end(serve, tmp_path, capsys):
         if t == "tune":
             assert sum(p["type"] == "image_url" for p in r["messages"][1]["content"]) == 2
             return steps.pop(0)
+        if t == "review" and "exactly these nets" in r["messages"][1]["content"]:
+            return walked(r)
         return {"architect": draft(), "review": {"findings": []}, "refute": {}}[t]
     f, _ = serve(answers)
     import os
@@ -274,6 +331,8 @@ def test_confirmed_fault_withholds_production_files(serve, tmp_path, capsys, pap
         t = task(r)
         if t == "architect":
             return draft()
+        if t == "review" and "exactly these nets" in r["messages"][1]["content"]:
+            return walked(r)
         if t == "review":
             return {"findings": [claim(title="regulator will fail", refs=["U1"])] if "Topic for this pass.\nPower" in r["messages"][1]["content"] else []}
         return {"verdict": "confirmed", "reasoning": "yes", "decisive_test": ""}

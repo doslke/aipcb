@@ -109,8 +109,8 @@ class Client:
         a, b = PRICES.get(model, (20, 60))  # unknown model: assume it is expensive
         return (tin * a + tout * b) / 1e6
 
-    def ask(self, task: str, role: str, system: str, user: str, answer: type[T], images: list[bytes] = ()) -> T:
-        """Send one question and return a checked answer of the requested type."""
+    def ask(self, task: str, role: str, system: str, user: str, answer: type[T], images: list[bytes] = (), think: int | None = None) -> T:
+        """Send one question and return a checked answer of the requested type. think: most tokens to spend on reasoning."""
         model = self.cfg.model(role)
         if images and model not in VISION:
             raise LLMError(f"{model} cannot look at images")
@@ -118,7 +118,7 @@ class Client:
             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(i).decode()}} for i in images]
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         for attempt in (1, 2):
-            text = self._send(task, model, messages, answer)
+            text = self._send(task, model, messages, answer, think)
             try:
                 return answer.model_validate_json(text)
             except ValidationError as e:
@@ -127,9 +127,9 @@ class Client:
                 messages = messages + [{"role": "assistant", "content": text[:20000]},
                                        {"role": "user", "content": f"That answer does not fit the format. Correct it and send the whole answer again.\n{str(e)[:1500]}"}]
 
-    def _send(self, task: str, model: str, messages: list, answer: type[BaseModel]) -> str:
+    def _send(self, task: str, model: str, messages: list, answer: type[BaseModel], think: int | None = None) -> str:
         schema = strict_schema(answer)
-        key = hashlib.sha256(json.dumps([model, messages, schema], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        key = hashlib.sha256(json.dumps([model, messages, schema] + ([think] if think else []), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         file = self.cfg.cache / f"{key[:32]}.json"
         if self.cfg.mode != "live" and file.exists():
             d = json.loads(file.read_text(encoding="utf-8"))
@@ -147,7 +147,7 @@ class Client:
             self.held += expect
         t = time.perf_counter()
         try:
-            text, tin, tout = self._http(model, messages, answer.__name__, schema)
+            text, tin, tout = self._http(model, messages, answer.__name__, schema, think)
             call = Call(task, model, tin, tout, self.price(model, tin, tout), time.perf_counter() - t, False)
             self._note(call, messages, text)
         finally:
@@ -158,7 +158,7 @@ class Client:
         file.write_text(json.dumps({"task": task, "model": model, "text": text, "tokens_in": tin, "tokens_out": tout, "cny": call.cny}, ensure_ascii=False), encoding="utf-8")
         return text
 
-    def _http(self, model: str, messages: list, name: str, schema: dict) -> tuple[str, int, int]:
+    def _http(self, model: str, messages: list, name: str, schema: dict, think: int | None = None) -> tuple[str, int, int]:
         import openai
         api_key = setting(KEY)
         if not api_key:
@@ -167,6 +167,7 @@ class Client:
         text, usage, finish = [], None, None
         try:  # streamed, because an answer with thinking can take minutes
             for part in client.chat.completions.create(model=model, messages=messages, stream=True, stream_options={"include_usage": True},
+                                                       extra_body={"enable_thinking": True, "thinking_budget": think} if think else None,
                                                        response_format={"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}}):
                 usage = part.usage or usage
                 for c in part.choices:

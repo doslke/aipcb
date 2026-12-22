@@ -24,6 +24,7 @@ from ..select.units import fmt
 from . import sheets
 
 TOPICS = {
+    "nets": "Every net, one by one. For each net in the list below say what it is for, then what every resistor, capacitor, diode and connector on it does to that purpose, using the worked-out figures. Ask of each part: would the signal still do its job if I had measured this board? Compare the level at rest with what the pin needs, and the time constant with the speed of the signal (USB 12 Mbit/s, I2C rise time at most 1 us at 100 kHz, serial at 115200 baud, debug clock about 1 MHz). Set sound to false when it would not, and report that as a finding.",
     "power": "Power: what happens at switch-on, switch-off and when the supply sags. Inrush current, the order rails come up, capacitance left at working voltage, regulator stability with the capacitors chosen, back-feeding, what a short on a connector does.",
     "signals": "Signals: levels during reset before software runs, a part powered off while its pins are driven, pins that share functions, open-drain lines, long lines leaving the board, whether the board can be programmed and recovered.",
     "datasheet": "Datasheet agreement: compare each chip's circuit with its excerpt. Missing parts, wrong connections of rarely used pins, operating conditions not met.",
@@ -33,7 +34,7 @@ LAYOUT_TOPICS = {
     "use": "Use and assembly: connectors a cable cannot reach, buttons and LEDs hidden or blocked, missing pin-1 or polarity marks, no way to probe or debug, tall parts in the way.",
 }
 
-NO_SHEETS = {"use"}  # datasheets do not help here and are most of the cost
+NO_SHEETS = {"use", "nets"}  # datasheets do not help here and are most of the cost
 
 RULE_TEXT = "\n".join(f"- {k}: {t}" for k, (t, _) in RULES.items())
 SYSTEM = f"""You review a small circuit board before it is ordered. It has already passed electrical rule checks, design rule checks and the rules listed below, so do not report what those cover unless you can show that a rule missed it.
@@ -71,6 +72,19 @@ class Claims(BaseModel):
     findings: list[Claim]
 
 
+class NetCheck(BaseModel):
+    net: str
+    purpose: str
+    effect: str = Field(description="what each part on the net does to that purpose, with the figures given")
+    sound: bool
+
+
+class Walk(BaseModel):
+    """nets comes first so that every net is thought through before anything is concluded."""
+    nets: list[NetCheck]
+    findings: list[Claim]
+
+
 class Verdict(BaseModel):
     verdict: Literal["confirmed", "refuted", "uncertain"]
     reasoning: str
@@ -90,6 +104,7 @@ class Item:
     claim: Claim
     status: str = "unproven"  # confirmed / unproven / rejected
     why: str = ""
+    struck: str = ""  # quotations that could not be found
 
     @property
     def blocks(self) -> bool:
@@ -115,7 +130,7 @@ def design_text(b: Board) -> str:
     """The circuit as plain facts. The reasons for the choices are left out on purpose."""
     lines = [f"Ambient up to {b.ambient:g} C.", "", "Supplies entering the board:"]
     lines += [f"- {n}: {s.what}, {s.vmin:g} to {s.vmax:g} V, up to {fmt(s.imax, 'A')}" for n, s in b.sources.items()]
-    lines += ["", "Rails (worked out by program):"] + [f"- {n}: {v.lo:.2f} to {v.hi:.2f} V, peak load {fmt(b.draw(n), 'A')}, from {v.origin}" for n, v in b.volts.items() if n != GND]
+    lines += ["", "Rails (worked out by program):"] + [f"- {n}: {v.lo:.2f} to {v.hi:.2f} V, peak load {fmt(b.draw(n), 'A')}, average load {fmt(b.draw(n, average=True), 'A')}, from {v.origin}" for n, v in b.volts.items() if n != GND]
     lines += ["", "Parts:"]
     for c in b.circuit.components:
         p = b.parts[c.ref]
@@ -131,13 +146,59 @@ def design_text(b: Board) -> str:
     return "\n".join(lines)
 
 
+def signals(b: Board) -> list[str]:
+    return [n for n in b.nets if n != GND and n not in b.volts]
+
+
+def net_facts(b: Board) -> str:
+    """What the resistors and capacitors on each signal net amount to. Models misjudge this; arithmetic does not."""
+    lines = ["Signal nets, worked out by program (level at rest from resistors alone, with every driver off and nothing plugged in):"]
+    volts = lambda n: 0.0 if n == GND else (b.volts[n].lo + b.volts[n].hi) / 2
+    for n in signals(b):
+        pull, series, cap, bits = [], [], 0.0, []
+        for r in b.on(n, "resistor"):
+            o, ohm = b.across(r, n), b.val(r, "resistance")
+            if o == GND or o in b.volts:
+                pull.append((volts(o), ohm))
+                bits.append(f"{r} {fmt(ohm, 'ohm')} to {o}")
+            elif o:
+                series.append(r)
+                bits.append(f"{r} {fmt(ohm, 'ohm')} in series to {o}")
+        for c in b.on(n, "mlcc") + b.on(n, "tantalum"):
+            o = b.across(c, n)
+            if o == GND or o in b.volts:
+                cap += b.val(c, "capacitance")
+            bits.append(f"{c} {fmt(b.val(c, 'capacitance'), 'F')} to {o}")
+        kind = lambda r: b.chips[r].kind if r in b.chips else b.kinds.get(r)
+        bits += [f"{r} ({kind(r)})" for r in b.on(n) if kind(r) not in (None, "resistor", "mlcc", "tantalum", "mcu", "sensor", "ldo", "buck")]
+        pins = [f"{r}.{b.names[r, k] or k}" for r, k in sorted(b.nets[n]) if r in b.chips and b.chips[r].kind in ("mcu", "sensor", "ldo", "buck")]
+        text = f"- {n}: pins {', '.join(pins) or 'of no chip'}; parts {', '.join(bits) or 'none'}"
+        if pull:
+            g = sum(1 / r for _, r in pull)
+            text += f"; at rest {sum(v / r for v, r in pull) / g:.2f} V through {fmt(1 / g, 'ohm')}"
+            if cap:
+                text += f", time constant {fmt(cap / g, 's')}"
+        elif not series:
+            text += "; no resistor sets its level"
+        if cap:
+            text += f"; {fmt(cap, 'F')} to ground or supply"
+        lines.append(text)
+    return "\n".join(lines)
+
+
 def layout_text(l) -> str:
     """Placement and routing as measured facts, for a model that cannot see pictures."""
-    from ..layout import rules
+    from ..layout import geometry, rules
     lines = [f"Board {l.width:g} x {l.height:g} mm, two layers, ground poured on both. Coordinates in mm from the top-left corner.", "", "Parts (centre, extent of pads):"]
     for r in l.by_ref:
         x0, y0, x1, y1 = l.shape(r).bounds
         lines.append(f"- {r}: ({(x0 + x1) / 2:.1f}, {(y0 + y1) / 2:.1f}), {x1 - x0:.1f} x {y1 - y0:.1f}")
+    lines += ["", "Connector and switch bodies (left, top, right, bottom), which reach further than their pads. The board spans 0 to its size:"]
+    for r, c in l.b.chips.items():
+        if c.hardware and r in l.d.get("parts", {}):
+            at = l.d["parts"][r]
+            q = [geometry.turn_rect(x, at["rot"]) for x in geometry.load(l.b.circuit.component(r).footprint).body]
+            lines.append(f"- {r} ({c.kind}): {at['x'] + min(x[0] for x in q):.1f}, {at['y'] + min(x[1] for x in q):.1f}, {at['x'] + max(x[2] for x in q):.1f}, {at['y'] + max(x[3] for x in q):.1f}")
     lines += ["", "Areas where a footprint forbids copper (for a radio module this is its antenna clearance), and what is in them:"]
     for k in l.d["keepouts"]:
         z = Polygon(k["poly"]).buffer(0)
@@ -180,10 +241,11 @@ def excerpts(b: Board, limit: int = 45000) -> tuple[str, dict[str, Path], list[s
 def tidy(b: Board, c: Claim) -> None:
     """Models write "U1 USBLC6-2SC6" where U1 is meant. A label must not cost a real finding."""
     known = {x.ref for x in b.circuit.components}
+    by_mpn = {p.mpn: r for r, p in b.parts.items() if r in b.chips}
 
     def ref(s: str) -> str:
         first = re.split(r"[\s.(:,/]", s.strip(), maxsplit=1)[0]
-        return s if s in known or first not in known else first
+        return s if s in known else first if first in known else by_mpn.get(s.strip(), s)
     c.refs = list(dict.fromkeys(ref(r) for r in c.refs))
     for e in c.evidence:
         if e.part:
@@ -201,24 +263,60 @@ def screen(b: Board, files: dict[str, Path], c: Claim) -> str | None:
         return "names neither a part nor a net"
     if not c.evidence:
         return "gives no evidence"
-    for e in c.evidence:
-        if e.kind == "datasheet":
-            if e.part not in files:
-                return f"quotes a datasheet that was not supplied ({e.part})"
-            if not e.page or not sheets.quoted_on(files[e.part], e.page, e.quote):
-                return f"the quoted words are not on page {e.page} of the datasheet of {e.part}"
+    bad = [x for e in c.evidence if (x := unfounded(files, e))]
+    return "; ".join(bad) if len(bad) == len(c.evidence) else None
+
+
+def unfounded(files: dict[str, Path], e: Evidence) -> str | None:
+    """Why a datasheet quotation cannot be relied on, or None."""
+    if e.kind != "datasheet":
+        return None
+    if e.part not in files:
+        return f"quotes a datasheet that was not supplied ({e.part})"
+    if not e.page or not sheets.quoted_on(files[e.part], e.page, e.quote):
+        return f"the quoted words are not on page {e.page} of the datasheet of {e.part}"
     return None
+
+
+def strike(files: dict[str, Path], c: Claim) -> str:
+    """Take out quotations that cannot be found. The finding still stands on its other evidence, and the next model is told.
+
+    Throwing the whole finding out lost real faults: models tend to join a table heading and a value into one "quotation".
+    """
+    bad = [(e, x) for e in c.evidence if (x := unfounded(files, e))]
+    c.evidence = [e for e in c.evidence if not any(e is b for b, _ in bad)]
+    return "\n".join(f'- struck out: "{e.quote[:200]}" ({x})' for e, x in bad)
 
 
 def review(client: Client, b: Board, topics: dict[str, str], extra: str = "", workers: int = 3) -> Review:
     out = Review()
     facts = design_text(b)
     quotes, files, out.no_sheet = excerpts(b)
+    table = net_facts(b)
     facts = f"DESIGN DATA\n{facts}\n\n{extra}"
     material = f"{facts}\n\nDATASHEET EXCERPTS\n{quotes}"
 
+    def walk() -> list[Claim]:
+        """Net by net. A net the model skips is asked for again; one it calls unsound becomes a finding."""
+        left, found = signals(b), []
+        for _ in range(2):
+            w = client.ask("review:nets", "review", SYSTEM, f"Topic for this pass.\n{topics['nets']}\n\nAnswer for exactly these nets: {', '.join(left)}\n\n{table}\n\n{facts}", Walk)
+            found += w.findings
+            told = {n for c in w.findings for n in c.nets}
+            for n in w.nets:
+                if n.net in left and not n.sound and n.net not in told:
+                    found.append(Claim(title=f"{n.net} does not do its job", severity="serious", confidence="medium", refs=[], nets=[n.net], mechanism=n.effect, symptom=n.purpose, fix="",
+                                       evidence=[Evidence(kind="design", part=None, page=None, quote=n.effect)]))
+            left = [n for n in left if n not in {c.net for c in w.nets}]
+            if not left:
+                return found
+        out.problems.append(f"nets: no answer for {', '.join(left)}")
+        return found
+
     def look(topic: str):
         try:
+            if topic == "nets":
+                return topic, walk()
             return topic, client.ask(f"review:{topic}", "review", SYSTEM, f"Topic for this pass.\n{topics[topic]}\n\n{facts if topic in NO_SHEETS else material}", Claims).findings
         except LLMError as e:
             return topic, e
@@ -234,11 +332,15 @@ def review(client: Client, b: Board, topics: dict[str, str], extra: str = "", wo
             it = Item(topic, c)
             if why := screen(b, files, c):
                 it.status, it.why = "rejected", f"by program: {why}"
+            else:
+                it.struck = strike(files, c)
             out.items.append(it)
+
+    struck = lambda it: f"A program could not find these quotations in the datasheets, so do not rely on them:\n{it.struck}\n\n" if it.struck else ""
 
     def challenge(it: Item) -> None:
         try:
-            v = client.ask("refute", "main", REFUTE, f"REPORTED FAULT\n{it.claim.model_dump_json(indent=1)}\n\n{material}", Verdict)
+            v = client.ask("refute", "main", REFUTE, f"REPORTED FAULT\n{it.claim.model_dump_json(indent=1)}\n\n{struck(it)}{table}\n\n{facts if it.topic in NO_SHEETS else material}", Verdict)
         except LLMError as e:
             it.why = f"no second opinion: {e}"
             if isinstance(e, OverBudget):

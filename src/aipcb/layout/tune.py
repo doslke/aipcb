@@ -265,6 +265,7 @@ def connect(r: Router, net: str, width: float, points=(), avoid=(), back_cost: f
     out = Route()
     tree = [todo.pop(0)]
     laid: list[dict] = []
+    last: list[dict] | None = None
     queue = marks
 
     def along(tracks):
@@ -319,14 +320,16 @@ def connect(r: Router, net: str, width: float, points=(), avoid=(), back_cost: f
         if queue:
             goal = queue.pop(0)
         else:
-            goal = min(todo, key=lambda p: min(math.dist((p["x"], p["y"]), (q["x"], q["y"])) for q in tree))
+            goal = min(todo, key=lambda p: min(math.dist((p["x"], p["y"]), (q["x"], q["y"])) for q in last or tree))
             todo.remove(goal)
         ways = [] if passing else reach(goal)  # tracks and vias still joined to the pad serve as well as the pad
-        got = r.route(net, tree, [goal] + ways, width, avoid=avoid, back_cost=back_cost, via_cost=via_cost)
+        # From a point on the way the track goes on from that point; starting elsewhere would leave a dead end there.
+        got = r.route(net, last or tree, [goal] + ways, width, avoid=avoid, back_cost=back_cost, via_cost=via_cost)
         if got is None:
             return None
         r.d["tracks"] = r.d["tracks"] + [dict(t, locked=False) for t in got.tracks]
         r.d["vias"] = r.d["vias"] + got.vias
+        last = [{"x": got.tracks[-1]["b"][0], "y": got.tracks[-1]["b"][1], "layers": [got.tracks[-1]["layer"]]}] if passing and got.tracks else last if passing else None
         laid += got.tracks
         out.tracks += got.tracks
         out.vias += got.vias
@@ -444,7 +447,7 @@ def with_model(w: Workbench, client: Client, rounds: int = 12, patience: int = 4
                 + "\n\nParts:\n" + "\n".join(parts) + "\n\nTried so far:\n" + ("\n".join(past) or "nothing"))
         pics = [picture.draw(d, w.width, w.height, l) for l in LAYERS]
         try:
-            c = client.ask("tune", "main", SYSTEM, user, Change, images=pics)
+            c = client.ask("tune", "main", SYSTEM, user, Change, images=pics, think=4000)  # without a limit one step once took six minutes
         except LLMError as e:
             return f"stopped: {e}"
         if c.action == "stop":

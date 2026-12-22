@@ -102,6 +102,13 @@ def test_records_hold_no_key_or_image(serve, tmp_path):
         c.ask("t", "review", "s", "q", Answer, images=[b"x"])
 
 
+def test_thinking_can_be_limited(serve):
+    f, c = serve(lambda r: {"name": "a", "size": 1})
+    c.ask("t", "main", "s", "q", Answer)
+    c.ask("t", "main", "s", "q", Answer, think=4000)
+    assert "thinking_budget" not in f.requests[0] and f.requests[1]["thinking_budget"] == 4000 and f.requests[1]["enable_thinking"] is True
+
+
 def test_parallel_calls_share_one_limit(serve):
     from concurrent.futures import ThreadPoolExecutor
     import time

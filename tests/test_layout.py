@@ -203,6 +203,17 @@ def test_a_point_on_the_way_does_not_replace_a_via(back):
     assert r and joined(r, d["pads"]) and any(LineString([t["a"], t["b"]]).distance(Point(10, 7)) < 0.06 for t in r.tracks)
 
 
+@pytest.mark.parametrize("way", [(10, 9), (4, 9), (17, 1), (10, 5)])
+def test_a_point_on_the_way_leaves_no_dead_end(way):
+    d = bare(pad("A", 2, 5), pad("A", 18, 5), pad("A", 18, 8))
+    r = tune.connect(Router(d, 20, 10), "A", 0.2, points=[way])
+    assert joined(r, d["pads"])
+    for t in r.tracks:
+        for e in (t["a"], t["b"]):
+            q = Point(e)
+            assert any(Polygon(p["poly"]).contains(q) for p in d["pads"]) or any(o is not t and LineString([o["a"], o["b"]]).distance(q) < 1e-6 for o in r.tracks), (e, r.tracks)
+
+
 def test_cut_off_ground_is_joined_again():
     rect = lambda x0, y0, x1, y1: {"net": "GND", "outer": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "holes": []}
     d = bare(pad("GND", 3, 5), pad("GND", 15, 5))
