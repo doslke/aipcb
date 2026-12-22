@@ -10,7 +10,7 @@ import json
 import math
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -20,7 +20,7 @@ from shapely.geometry import LineString, Point as ShapelyPoint, Polygon
 from .. import kicad
 from ..board import BoardSpec
 from ..design.compose import GND
-from ..design.rules import Board, Finding
+from ..design.rules import Board, Finding, match_caps
 from ..llm.client import Client, LLMError
 from ..pipeline import GateFailed, Run
 from ..project import CLASSES
@@ -58,6 +58,7 @@ class Workbench:
     height: float
     state: State | None = None
     steps: list[Step] = field(default_factory=list)
+    stuck: list[tuple[str, str]] = field(default_factory=list)  # ground pads the last change walled in
     hidden: list[str] | None = None  # references without silkscreen space, once a move has rearranged them
 
     def __post_init__(self):
@@ -78,6 +79,7 @@ class Workbench:
 
     def attempt(self, source: str, what: str, ops: list[dict] | None, reason: str = "") -> bool:
         before = self.state.score["cost"]
+        self.stuck = []
         if not ops:
             self.steps.append(Step(source, what, False, reason or "no legal route found", before))
             return False
@@ -87,8 +89,12 @@ class Workbench:
                 new = self.measure()
             except GateFailed:  # the change may have cut the ground pour or blocked a thermal spoke; the first pass mends these too
                 from .run import mend_spokes
-                if joins := bridges(kicad.worker("dump", self.geo, self.run.work), self.width, self.height):
-                    kicad.worker("edit", self.geo | {"ops": joins}, self.run.work)
+                now = kicad.worker("dump", self.geo, self.run.work)
+                gone, lost = [], []
+                prune(now, sorted({t["net"] for t in now["tracks"]} - {GND}), gone, lost)
+                mend = [{"op": "delete_track", "net": t["net"], "layer": t["layer"], "a": t["a"], "b": t["b"]} for t in gone] + [{"op": "delete_via", "net": v["net"], "x": v["x"], "y": v["y"]} for v in lost]
+                if mend := mend + bridges(now, self.width, self.height, stuck=self.stuck):
+                    kicad.worker("edit", self.geo | {"ops": mend}, self.run.work)
                 mend_spokes(self.run, self.geo)
                 new = self.measure()
         except (GateFailed, kicad.ToolError) as e:
@@ -105,6 +111,47 @@ class Workbench:
         self.steps.append(Step(source, what, False, f"not better: errors {new.score['errors']}, warnings {new.score['warnings']}, cost {new.score['cost']:g}", before, new.score["cost"]))
         return False
 
+    def centre(self, ref: str) -> tuple[float, float]:
+        q = self.outline(ref)
+        return (min(r[0] for r in q) + max(r[2] for r in q)) / 2, (min(r[1] for r in q) + max(r[3] for r in q)) / 2
+
+    def twice(self, once) -> bool:
+        """Try a change; when it walls in ground pads, try again with those pads tied down first."""
+        if once(()):
+            return True
+        if self.stuck and self.steps[-1].after is None:
+            guard = list(dict.fromkeys(self.stuck))
+            self.steps.pop()
+            return once(guard)
+        return False
+
+    def shift(self, source: str, what: str, ref: str, cx: float, cy: float, rot: int) -> bool:
+        return self.twice(lambda guard: self._shift(source, what, ref, cx, cy, rot, guard))
+
+    def _shift(self, source: str, what: str, ref: str, cx: float, cy: float, rot: int, guard=()) -> bool:
+        """Move a part, and with it the capacitors that must stay beside it. Judged as one change."""
+        whole = self.state
+        x0, y0 = self.centre(ref)
+        follow = [q for q, chip, *_ in match_caps(self.b)[0] if chip == ref]
+        jobs = [(ref, cx, cy, rot)] + [(q, self.centre(q)[0] + cx - x0, self.centre(q)[1] + cy - y0, whole.dump["parts"][q]["rot"]) for q in follow]
+        try:
+            for k, job in enumerate(jobs):
+                ops, why = self.relocate(*job, guard=guard)
+                if k == len(jobs) - 1 or not ops:
+                    if not ops and k:
+                        self._undo()
+                    kept = self.attempt(source, f"{what}, {why}" if ops else what, ops, why)
+                    if not kept:
+                        self.state = whole
+                    return kept
+                kicad.worker("edit", self.geo | {"ops": ops}, self.run.work)
+                self.state = replace(whole, dump=kicad.worker("dump", self.geo, self.run.work))
+        except kicad.ToolError as e:
+            self._undo()
+            self.state = whole
+            self.steps.append(Step(source, what, False, str(e)[:300], whole.score["cost"]))
+        return False
+
     def _undo(self) -> None:
         shutil.copy2(self.saved, self.run.pcb)
 
@@ -112,12 +159,26 @@ class Workbench:
     def width_of(self, net: str) -> float:
         return CLASSES[next(n.cls for n in self.b.circuit.nets if n.name == net)]["track_width"]
 
-    def reroute(self, dump: dict, net: str, points=(), avoid=(), back_cost: float = 1.0, via_cost: float = 4.0) -> list[dict] | None:
+    def reroute(self, dump: dict, net: str, points=(), avoid=(), back_cost: float = 1.0, via_cost: float = 4.0, guard=()) -> list[dict] | None:
         """Take a net's tracks out and lay it again through the given points."""
         base = dict(dump, tracks=[t for t in dump["tracks"] if t["net"] != net or t["locked"]], vias=[v for v in dump["vias"] if v["net"] != net or v.get("locked")])
         r = Router(base, self.width, self.height)
+        first = self.secure(r, guard)
         got = connect(r, net, self.width_of(net), points, avoid, back_cost, via_cost)
-        return None if got is None else [{"op": "clear_net", "net": net}] + got.ops()
+        return None if got is None else [{"op": "clear_net", "net": net}] + first + got.ops()
+
+    def secure(self, r: Router, guard) -> list[dict]:
+        """Tie ground pads down with a track of their own before other nets are laid round them."""
+        ops = []
+        for ref, num in guard:
+            pad = [p for p in r.d["pads"] if p["ref"] == ref and p["num"] == num and p["net"] == GND]
+            goals = [v | {"layers": list(LAYERS)} for v in r.d["vias"] if v["net"] == GND] + [p for p in r.d["pads"] if p["net"] == GND and p["hole"]]
+            got = r.route(GND, pad, goals, 0.2, via_cost=2.0) if pad and goals else None
+            if got:
+                r.d["tracks"] = r.d["tracks"] + [dict(t, locked=False) for t in got.tracks]
+                r.d["vias"] = r.d["vias"] + got.vias
+                ops += got.ops()
+        return ops
 
     def outline(self, ref: str, x: float | None = None, y: float | None = None, rot: int | None = None) -> list[tuple]:
         """Body rectangles of a part where it is, or where it would be."""
@@ -131,7 +192,10 @@ class Workbench:
         box = self.outline(ref, 0, 0, rot)
         mx, my = (min(r[0] for r in box) + max(r[2] for r in box)) / 2, (min(r[1] for r in box) + max(r[3] for r in box)) / 2
         others = [r for c in self.b.circuit.components if c.ref != ref for r in self.outline(c.ref)]
-        others += [Polygon(k["poly"]).bounds for k in self.state.dump["keepouts"]]
+        fp, now = geometry.load(next(c.footprint for c in self.b.circuit.components if c.ref == ref)), self.state.dump["parts"][ref]
+        own = [tuple(v + o for v, o in zip(geometry.turn_rect(q, now["rot"]), (now["x"], now["y"]) * 2)) for q in fp.keepout]
+        zones = [Polygon(k["poly"]).bounds for k in self.state.dump["keepouts"]]
+        others += [z for z in zones if not any(max(abs(a - b) for a, b in zip(z, q)) < 0.05 for q in own)]
         n = int(reach / 0.1)
         for i, j in sorted(((i, j) for i in range(-n, n + 1) for j in range(-n, n + 1) if i * i + j * j <= n * n), key=lambda q: (q[0] ** 2 + q[1] ** 2, q)):
             x, y = round(cx - mx + i * 0.1, 2), round(cy - my + j * 0.1, 2)
@@ -141,7 +205,7 @@ class Workbench:
                 return x, y
         return None
 
-    def relocate(self, ref: str, cx: float, cy: float, rot: int) -> tuple[list[dict] | None, str]:
+    def relocate(self, ref: str, cx: float, cy: float, rot: int, guard=()) -> tuple[list[dict] | None, str]:
         """Move a part to the nearest free place around a body centre and lay every net it touches again."""
         part = next((c for c in self.b.circuit.components if c.ref == ref), None)
         if part is None:
@@ -154,8 +218,12 @@ class Workbench:
         x, y = spot
         d = json.loads(json.dumps(self.state.dump))
         nets = sorted({p["net"] for p in pads if p["net"] and p["net"] != GND and not p["net"].startswith("unconnected-")})
-        if any(t["locked"] and any(Polygon(p["poly"]).distance(LineString([t["a"], t["b"]])) < 0.01 for p in pads if t["layer"] in p["layers"] and t["net"] == p["net"]) for t in d["tracks"]):
+        touches = lambda t, ps: any(Polygon(p["poly"]).distance(LineString([t["a"], t["b"]])) < 0.01 for p in ps if t["layer"] in p["layers"] and t["net"] == p["net"])
+        held = [t for t in d["tracks"] if t["locked"] and touches(t, pads)]
+        others = [p for p in d["pads"] if p["ref"] != ref]
+        if any(touches(t, others) or math.dist(t["a"], t["b"]) > 1.0 for t in held):
             return None, f"{ref} is held by a locked critical track"
+        # What is left are the short ways out of the part's own no-copper area. They are made anew where it goes.
         # Ground stubs that end on the part go with it; the pour picks the pads up again.
         shapes = [Polygon(p["poly"]).buffer(0.2) for p in pads]
         stubs = [t for t in d["tracks"] if t["net"] == GND and not t["locked"] and any(s.contains(ShapelyPoint(e)) for s in shapes for e in (t["a"], t["b"]))]
@@ -167,9 +235,26 @@ class Workbench:
         for p in d["pads"]:
             if p["ref"] == ref:
                 p["x"], p["y"], p["poly"] = place[p["num"]].pop(0)
-        # Copper of other nets under the new pads has to give way too.
+        d["tracks"] = [t for t in d["tracks"] if t not in held]
+        out_ways = []
+        if fp.keepout:
+            old = self.state.dump["parts"][ref]
+            was = [tuple(v + o for v, o in zip(geometry.turn_rect(q, old["rot"]), (old["x"], old["y"]) * 2)) for q in fp.keepout]
+            own = [k for k in d["keepouts"] if any(max(abs(a - b) for a, b in zip(Polygon(k["poly"]).bounds, q)) < 0.05 for q in was)]
+            if len(own) != len(fp.keepout):
+                return None, f"the no-copper area of {ref} was not recognised"
+            d["keepouts"] = [k for k in d["keepouts"] if k not in own]
+            carry = lambda px, py: [v + o for v, o in zip(geometry.turn(px - old["x"], py - old["y"], (rot - old["rot"]) % 360), (x, y))]
+            mine = [{"layers": k["layers"], "poly": [carry(*q) for q in k["poly"]]} for k in own]
+            from .run import escapes
+            out_ways = escapes({"keepouts": mine, "pads": [p for p in d["pads"] if p["ref"] == ref]})
+            d["keepouts"] += mine
+        # Copper of other nets under the new pads, ways out and no-copper areas has to give way too.
         dead_vias, pushed = [], set()
-        for p in (q for q in d["pads"] if q["ref"] == ref):
+        claims = [q for q in d["pads"] if q["ref"] == ref]
+        claims += [{"net": t["net"], "layers": [t["layer"]], "poly": list(LineString([t["a"], t["b"]]).buffer(t["w"] / 2).exterior.coords)} for t in out_ways]
+        claims += [{"net": None, "layers": k["layers"], "poly": k["poly"]} for k in (mine if fp.keepout else [])]
+        for p in claims:
             pad = Polygon(p["poly"])
             for q in d["pads"]:
                 if q["ref"] != ref and q["net"] != p["net"] and set(q["layers"]) & set(p["layers"]) and pad.distance(Polygon(q["poly"])) < 0.15:
@@ -205,11 +290,11 @@ class Workbench:
                 gone = [t for t in d["tracks"] if t["net"] in nets and not t["locked"] and hit(t)]
                 lost = [v for v in d["vias"] if v["net"] in pushed and any(g.distance(ShapelyPoint(v["x"], v["y"])) < max(v["d"] / 2 + 0.16, v["hole"] / 2 + 0.26) for g in fresh)]
                 prune(d, nets, gone, lost)
-            base = dict(d, tracks=[t for t in d["tracks"] if t not in gone and t not in stubs], vias=[v for v in d["vias"] if v not in lost and v not in dead_vias])
+            base = dict(d, tracks=[t for t in d["tracks"] if t not in gone and t not in stubs] + [{k: t[k] for k in ("net", "layer", "a", "b", "w", "locked")} for t in out_ways], vias=[v for v in d["vias"] if v not in lost and v not in dead_vias])
             best: tuple[float, list[dict]] | None = None
             for order in (sorted(nets, key=span), sorted(nets, key=pins), sorted(nets, key=pins, reverse=True)):
                 r = Router(dict(base, tracks=list(base["tracks"]), vias=list(base["vias"])), self.width, self.height)
-                laid, cost = [], 0.0
+                laid, cost = self.secure(r, guard), 0.0
                 for n in order:
                     got = connect(r, n, self.width_of(n))
                     if got is None:
@@ -221,9 +306,9 @@ class Workbench:
                     if best is None or cost < best[0]:
                         best = cost, laid
             if best:
-                out = [{"op": "delete_track", "net": t["net"], "layer": t["layer"], "a": t["a"], "b": t["b"]} for t in gone + stubs]
+                out = [{"op": "delete_track", "net": t["net"], "layer": t["layer"], "a": t["a"], "b": t["b"]} for t in gone + stubs + held]
                 out += [{"op": "delete_via", "net": v["net"], "x": v["x"], "y": v["y"]} for v in lost + dead_vias]
-                return out + move + best[1], f"placed at ({x}, {y})"
+                return out + move + out_ways + best[1], f"placed at ({x}, {y})"
         return None, f"{stuck} could not be laid again with {ref} there"
 
 
@@ -233,6 +318,11 @@ def prune(d: dict, nets: list[str], gone: list[dict], lost: list[dict]) -> None:
         pads = [(p["layers"], Polygon(p["poly"])) for p in d["pads"] if p["net"] == n]
         ts = [t for t in d["tracks"] if t["net"] == n and t not in gone]
         vs = [v for v in d["vias"] if v["net"] == n and v not in lost]
+        for t in list(ts):  # a piece lying entirely on a longer track counts as a loose end
+            if not t["locked"] and any(o["layer"] == t["layer"] and math.dist(o["a"], o["b"]) > math.dist(t["a"], t["b"]) + 1e-3
+                                       and all(LineString([o["a"], o["b"]]).distance(ShapelyPoint(e)) < 0.005 for e in (t["a"], t["b"])) for o in ts):
+                ts.remove(t)
+                gone.append(t)
         again = True
         while again:
             again = False
@@ -318,13 +408,16 @@ def connect(r: Router, net: str, width: float, points=(), avoid=(), back_cost: f
     while queue or todo:
         passing = bool(queue)
         if queue:
-            goal = queue.pop(0)
+            mark = queue.pop(0)
+            goals = r.free_near(net, mark["x"], mark["y"], width, avoid)  # the point asked for may lie on something
+            if not goals:
+                continue
         else:
             goal = min(todo, key=lambda p: min(math.dist((p["x"], p["y"]), (q["x"], q["y"])) for q in last or tree))
             todo.remove(goal)
         ways = [] if passing else reach(goal)  # tracks and vias still joined to the pad serve as well as the pad
         # From a point on the way the track goes on from that point; starting elsewhere would leave a dead end there.
-        got = r.route(net, last or tree, [goal] + ways, width, avoid=avoid, back_cost=back_cost, via_cost=via_cost)
+        got = r.route(net, last or tree, goals if passing else [goal] + ways, width, avoid=avoid, back_cost=back_cost, via_cost=via_cost)
         if got is None:
             return None
         r.d["tracks"] = r.d["tracks"] + [dict(t, locked=False) for t in got.tracks]
@@ -363,6 +456,29 @@ def plain(w: Workbench, nets: int = 10, seconds: float = 90, turning: float = 60
     """Without a model: lay each of the worst nets again, then turn small parts round, and keep what helps."""
     reroutes(w, nets, seconds)
     turns(w, turning)
+    warned(w, turning)
+
+
+def warned(w: Workbench, seconds: float) -> None:
+    """Shift the parts that warnings name, nearest places first, until the warning is gone."""
+    end = time.perf_counter() + seconds
+    kinds = {c.ref: c.footprint.split(":")[0] for c in w.b.circuit.components}
+    small = lambda r: kinds.get(r) in TURN or (r in w.b.chips and w.b.chips[r].kind == "sensor")
+    for f in list(w.state.findings):
+        for ref in filter(small, f.refs):
+            rot = w.state.dump["parts"][ref]["rot"]
+            x, y = w.centre(ref)
+            # Away from the other parts the warning names first, and far enough to matter.
+            rest = [w.centre(r) for r in f.refs if r != ref]
+            gain = lambda q: min((math.dist(q, r) for r in rest), default=0.0)
+            around = [(x + far * math.cos(a * math.pi / 4), y + far * math.sin(a * math.pi / 4)) for far in (4.0, 6.0, 2.0) for a in range(8)]
+            if rest:
+                around.sort(key=lambda q: -gain(q))
+            for cx, cy in around:
+                if time.perf_counter() > end or f.message not in {g.message for g in w.state.findings}:
+                    break
+                if 1 < cx < w.width - 1 and 1 < cy < w.height - 1:
+                    w.shift("plain", f"shift {ref} away ({f.rule})", ref, cx, cy, rot)
 
 
 def turns(w: Workbench, seconds: float) -> None:
@@ -373,10 +489,13 @@ def turns(w: Workbench, seconds: float) -> None:
     for c in sorted((c for c in w.b.circuit.components if c.footprint.split(":")[0] in TURN), key=lambda c: (worst(c), c.ref)):
         if time.perf_counter() > end:
             return
-        q = w.outline(c.ref)
-        x, y = (min(r[0] for r in q) + max(r[2] for r in q)) / 2, (min(r[1] for r in q) + max(r[3] for r in q)) / 2
-        ops, why = w.relocate(c.ref, x, y, (w.state.dump["parts"][c.ref]["rot"] + 180) % 360)
-        w.attempt("plain", f"turn {c.ref} round", ops, why)
+        x, y = w.centre(c.ref)
+        rot = (w.state.dump["parts"][c.ref]["rot"] + 180) % 360
+
+        def once(guard):
+            ops, why = w.relocate(c.ref, x, y, rot, guard)
+            return w.attempt("plain", f"turn {c.ref} round", ops, why)
+        w.twice(once)
 
 
 def reroutes(w: Workbench, nets: int, seconds: float) -> None:
@@ -388,7 +507,7 @@ def reroutes(w: Workbench, nets: int, seconds: float) -> None:
             return
         done.add(row["net"])
         for back, via in ((1.6, 4.0), (1.0, 2.5)):
-            if w.attempt("plain", f"re-route {row['net']}", w.reroute(w.state.dump, row["net"], back_cost=back, via_cost=via)):
+            if w.twice(lambda guard: w.attempt("plain", f"re-route {row['net']}", w.reroute(w.state.dump, row["net"], back_cost=back, via_cost=via, guard=guard))):
                 break
 
 
@@ -464,16 +583,16 @@ def _apply(w: Workbench, c: Change) -> bool:
         what = f"re-route {c.net} through {[(p.x, p.y) for p in c.through]} side {c.side} ({c.problem[:120]})"
         if c.net not in w.b.nets or c.net == GND:
             return w.attempt("model", what, None, f"there is no signal net {c.net}")
-        ops = w.reroute(w.state.dump, c.net, [(p.x, p.y) for p in c.through[:4]], [(min(a.x0, a.x1), min(a.y0, a.y1), max(a.x0, a.x1), max(a.y0, a.y1)) for a in c.avoid[:6]],
-                        back_cost={"front": 3.0, "back": 0.5, "any": 1.0}[c.side])
-        return w.attempt("model", what, ops)
+        points = [(p.x, p.y) for p in c.through[:4]]
+        avoid = [(min(a.x0, a.x1), min(a.y0, a.y1), max(a.x0, a.x1), max(a.y0, a.y1)) for a in c.avoid[:6]]
+        back = {"front": 3.0, "back": 0.5, "any": 1.0}[c.side]
+        return w.twice(lambda guard: w.attempt("model", what, w.reroute(w.state.dump, c.net, points, avoid, back_cost=back, guard=guard)))
     what = f"move {c.ref} to ({c.x}, {c.y}) rotation {c.rot} ({c.problem[:120]})"
     if None in (c.ref, c.x, c.y, c.rot):
         return w.attempt("model", what, None, "a move needs ref, x, y and rot")
     if c.ref not in {q.ref for q in w.b.circuit.components}:
         return w.attempt("model", what, None, f"there is no part {c.ref}")
-    ops, why = w.relocate(c.ref, round(c.x, 1), round(c.y, 1), c.rot)
-    return w.attempt("model", f"{what}, {why}" if ops else what, ops, why)
+    return w.shift("model", what, c.ref, round(c.x, 1), round(c.y, 1), c.rot)
 
 
 def open_bench(b: Board, folder: Path, name: str, width: float, height: float) -> Workbench:

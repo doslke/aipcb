@@ -38,6 +38,7 @@ class DesignSpec(Strict):
     boards: int = Field(gt=0)
     costs: Costs
     price: Price = Price()
+    chip_price: dict[str, Range] = {}  # price of one part by chip kind: mcu, sensor, ldo, buck, connector ...
     ambient_max: float = 50
     blocks: list[BlockSpec] = Field(min_length=1)
     nets: dict[str, list[str]]  # net name -> "block.port"
@@ -205,6 +206,7 @@ class Composer:
         final: dict[str, str] = {GND: GND}
         for name, ports in self.spec.nets.items():
             for p in ports:
+                p = self._alias(p)
                 if p not in self.ports:
                     known = [k.partition(".")[2] for k in self.ports if k.startswith(p.partition(".")[0] + ".")]
                     raise DesignError(f"net {name}: no port {p!r}" + (f"; that block has {', '.join(known)}" if known else ""))
@@ -239,12 +241,18 @@ class Composer:
                         {p.ref: p.slot["category"] for p in self.parts}, sources,
                         {(p.ref, pin): r for p, pin, r in self.roles})
 
+    def _alias(self, p: str) -> str:
+        """Some pins share a pad and carry both names: PA14 means PA14/PA15."""
+        block, _, pin = p.partition(".")
+        same = [k for k in self.ports if k.startswith(block + ".") and pin in k.partition(".")[2].split("/")]
+        return same[0] if p not in self.ports and len(same) == 1 else p
+
     def _request(self) -> Request:
         slots = []
         for p in self.parts:
             need = [Constraint(param=a, op=o, value=v) for a, o, v in p.slot["need"]]
             slots.append(Slot(id=f"{p.block}.{p.role}", refs=[p.ref], category=p.slot["category"], need=need, packages=p.slot.get("packages", []),
-                              symbol=p.symbol if not p.chip else None))
+                              symbol=p.symbol if not p.chip else None, price=self.spec.chip_price.get(p.chip.kind) if p.chip else None))
         return Request(name=self.spec.name, boards=self.spec.boards, costs=self.spec.costs, price=self.spec.price, slots=slots)
 
 
@@ -269,6 +277,8 @@ def options(spec: DesignSpec) -> dict[str, list[str]]:
             allowed = [c for c in allowed if CHIPS[c].humidity]
             if not allowed:
                 raise DesignError(f"{b.id}: {want} does not measure humidity")
+        if b.module == "buck" and "vout" in b.params:  # a chip with another fixed voltage is no alternative
+            allowed = [c for c in allowed if CHIPS[c].vout is None or abs(CHIPS[c].vout - b.params["vout"]) < 0.01] or allowed
         out[b.id] = allowed
     return out
 

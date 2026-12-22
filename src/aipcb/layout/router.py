@@ -78,6 +78,17 @@ class Router:
             out.append(self._mask(self._items(net, l), half + self.clear + slack(half + self.clear)) | zone)
         return out
 
+    def free_near(self, net: str, x: float, y: float, width: float, avoid=(), reach: float = 2.0) -> list[dict]:
+        """For each layer, the point nearest to x, y where a track of this net may run."""
+        out = []
+        far = np.hypot(self.gx - x, self.gy - y)
+        for l, b in zip(LAYERS, self.blocked(net, width / 2, avoid)):
+            d = np.where(b, np.inf, far)
+            k = int(np.argmin(d))
+            if d[k] <= reach:
+                out.append({"x": round(float(self.gx[k]), 3), "y": round(float(self.gy[k]), 3), "layers": [l], "off": float(d[k])})
+        return [p for p in out if p["off"] <= min(q["off"] for q in out) + 0.5]
+
     # -- search -------------------------------------------------------------------
     def route(self, net: str, start: list[dict], goal: list[dict], width: float, via=(0.6, 0.3), via_cost: float = 4.0,
               back_cost: float = 1.0, avoid=(), limit: int = 400_000) -> Route | None:
@@ -87,6 +98,13 @@ class Router:
         vb = self.blocked(net, via[0] / 2, avoid)
         holes = self._mask([Point(p["x"], p["y"]).buffer(p["hole"] / 2) for p in self.d["pads"] + self.d["vias"] if p["hole"]], via[1] / 2 + 0.25)
         via_ok = ~(vb[0] | vb[1] | holes)
+        # A via that swallows the end of a track without sitting on it is a fault, so keep away from ends or land exactly on one.
+        ends = [e for t in self.d["tracks"] if t["net"] == net for e in (t["a"], t["b"])]
+        via_ok &= ~self._mask([Point(e) for e in ends], via[0] / 2 + 0.02)
+        for p in start + goal:
+            i, j = int(round(p["x"] / s)), int(round(p["y"] / s))
+            if p.get("d") == 0 and 0 <= i < self.nx and 0 <= j < self.ny and not (vb[0] | vb[1] | holes)[i * self.ny + j]:
+                via_ok[i * self.ny + j] = True
         free = [~b for b in block]
         cells = lambda ps: {(LAYERS.index(l), int(round(p["x"] / s)), int(round(p["y"] / s))) for p in ps for l in p["layers"]}
         starts, goals = cells(start), cells(goal)
@@ -145,8 +163,8 @@ class Router:
             path.append(c)
         path.reverse()
         s, out, i = self.step, Route(), 0
-        ends = {q: exact[q] for q in (path[0], path[-1]) if exact and q in exact}
-        pos = lambda q: list(ends.get(q) or (round(q[1] * s, 3), round(q[2] * s, 3)))
+        ends = {q[1:]: exact[q] for q in (path[0], path[-1]) if exact and q in exact}  # on either layer: the end may be a via
+        pos = lambda q: list(ends.get(q[1:]) or (round(q[1] * s, 3), round(q[2] * s, 3)))
         while i < len(path) - 1:
             a, b = path[i], path[i + 1]
             if a[0] != b[0]:
@@ -202,8 +220,11 @@ def stitching(dump: dict, width: float, height: float, net: str = "GND", pitch: 
     return out
 
 
-def bridges(dump: dict, width: float, height: float, net: str = "GND", via=(0.6, 0.3)) -> list[dict]:
-    """Vias, or failing that short tracks, that join separated pieces of a poured net to the largest one."""
+def bridges(dump: dict, width: float, height: float, net: str = "GND", via=(0.6, 0.3), stuck: list | None = None) -> list[dict]:
+    """Vias, or failing that short tracks, that join separated pieces of a poured net to the largest one.
+
+    Pads that cannot be reached are added to stuck as (part, pin).
+    """
     nodes = [({l}, fill_shape(f), None) for l in LAYERS for f in dump["fills"][l] if f["net"] == net]
     nodes += [(set(p["layers"]), Polygon(p["poly"]), p) for p in dump["pads"] if p["net"] == net]
     nodes += [(set(LAYERS), Point(v["x"], v["y"]).buffer(v["d"] / 2), v | {"layers": list(LAYERS)}) for v in dump["vias"] if v["net"] == net]
@@ -254,7 +275,9 @@ def bridges(dump: dict, width: float, height: float, net: str = "GND", via=(0.6,
         else:
             got = Router(dump, width, height).route(net, [n[2] for n in g if n[2]], [n[2] for n in main if n[2]], 0.2)
             if got is None:
-                return []  # cannot be mended here
+                if stuck is not None:
+                    stuck += [(n[2]["ref"], n[2]["num"]) for n in g if n[2] and "ref" in n[2]]
+                continue
             out += got.ops()
         main = main + g
     return out

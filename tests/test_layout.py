@@ -74,6 +74,15 @@ def test_user_can_fix_the_side():
     assert all(place(pr, s, 4000).spots["J1"].side == "left" for s in range(3))
 
 
+def test_user_can_ask_for_a_side_for_any_part():
+    """Two sensors wanted on opposite sides once ended up next to each other, and nothing complained."""
+    b, pr = problem("dc_logger")
+    one, two = [r for r, c in b.chips.items() if c.kind == "sensor"][:2]
+    pr.sides = {one: "left", two: "right"}
+    best = min((place(pr, s, steps=15000) for s in range(3)), key=lambda p: (not p.clear, p.cost))
+    assert best.clear and best.spots[one].x < 0.35 * pr.width and best.spots[two].x > 0.65 * pr.width
+
+
 def test_impossible_board_is_not_called_clear():
     _, pr = problem("dc_logger", (22, 16))
     assert not place(pr, 0, 4000).clear
@@ -214,6 +223,53 @@ def test_a_point_on_the_way_leaves_no_dead_end(way):
             assert any(Polygon(p["poly"]).contains(q) for p in d["pads"]) or any(o is not t and LineString([o["a"], o["b"]]).distance(q) < 1e-6 for o in r.tracks), (e, r.tracks)
 
 
+@pytest.mark.parametrize("off", [0.0, 0.03, 0.05])
+def test_a_via_at_the_end_of_a_track_sits_in_its_middle(off):
+    # A locked way out of a pad ends off the grid, and only the back leads on from there.
+    stub = {"net": "A", "layer": "F.Cu", "a": [18 + off, 5 + off], "b": [17.4 + off, 5 + off], "w": 0.2, "locked": True}
+    d = bare(pad("A", 2, 5), pad("A", 18 + off, 5 + off, size=0.3), tracks=[stub, wall(16.6, 0, 10)])
+    r = tune.connect(Router(d, 20, 10), "A", 0.2)
+    assert r and r.vias
+    for t in [stub, *r.tracks]:
+        for e in (t["a"], t["b"]):
+            for v in r.vias:
+                gap = math.dist(e, (v["x"], v["y"]))
+                assert gap < 1e-6 or gap > v["d"] / 2, (e, v)
+
+
+def test_a_way_point_on_top_of_something_is_moved_aside():
+    d = bare(pad("A", 2, 5), pad("A", 18, 5), pad("B", 10, 8, size=1.5))
+    d["vias"] = [{"net": "GND", "x": 6.0, "y": 8.0, "d": 0.6, "hole": 0.3}]
+    r = tune.connect(Router(d, 20, 12), "A", 0.2, points=[(6, 8), (10, 8)])
+    assert r and joined(r, d["pads"][:2]) and clearance(r, d, "A") >= 0.15 - 1e-6
+    assert max(e[1] for t in r.tracks for e in (t["a"], t["b"])) > 7
+    assert all(LineString([t["a"], t["b"]]).buffer(0.1).distance(Point(6, 8).buffer(0.3)) >= 0.15 - 1e-6 for t in r.tracks)
+
+
+def test_loose_pieces_are_trimmed():
+    t = lambda a, b, **k: {"net": "A", "layer": "F.Cu", "a": a, "b": b, "w": 0.2, "locked": False} | k
+    good = [t([2, 5], [10, 5]), t([10, 5], [18, 5])]
+    spur, tail, over = t([10, 5], [10, 7]), t([10, 7], [11, 7]), t([4, 5], [4.5, 5])
+    d = bare(pad("A", 2, 5), pad("A", 18, 5), tracks=[*good, spur, tail, over])
+    gone, lost = [], []
+    tune.prune(d, ["A"], gone, lost)
+    assert all(x in gone for x in (spur, tail, over)) and not any(x in gone for x in good)
+
+
+def test_a_walled_in_ground_pad_is_reported_and_can_be_tied_down():
+    rect = lambda x0, y0, x1, y1: {"net": "GND", "outer": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "holes": []}
+    ring = [{"net": "A", "layer": l, "a": a, "b": b, "w": 0.2, "locked": False} for l in ("F.Cu", "B.Cu")
+            for a, b in (([4, 4], [6, 4]), ([6, 4], [6, 6]), ([6, 6], [4, 6]), ([4, 6], [4, 4]))]
+    d = bare(pad("GND", 5, 5), pad("GND", 15, 5), tracks=ring)
+    d["fills"] = {"F.Cu": [rect(4.6, 4.6, 5.4, 5.4), rect(8, 1, 19, 9)], "B.Cu": []}
+    d["vias"] = [{"net": "GND", "x": 12.0, "y": 5.0, "d": 0.6, "hole": 0.3}]
+    stuck = []
+    assert bridges(d, 20, 10, stuck=stuck) == [] and stuck == [("P5_5", "1")]
+    w = object.__new__(tune.Workbench)
+    r = Router(dict(d, tracks=[]), 20, 10)  # with the ring taken out the pad can be led away first
+    assert w.secure(r, stuck) and len(r.d["tracks"]) >= 1
+
+
 def test_cut_off_ground_is_joined_again():
     rect = lambda x0, y0, x1, y1: {"net": "GND", "outer": [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], "holes": []}
     d = bare(pad("GND", 3, 5), pad("GND", 15, 5))
@@ -303,6 +359,18 @@ def test_narrow_supply_track(made):
 
 def test_copper_under_an_antenna(made):
     assert "LR04" in found(made, lambda d: d["keepouts"].append({"layers": ["F.Cu"], "poly": [[5, 5], [9, 5], [9, 9], [5, 9]]}))
+
+
+def test_part_on_the_wrong_side(made):
+    b, d, (w, h), _ = made
+    r = next(iter(b.chips))
+    x = view(made).shape(r).centroid.x
+    try:
+        b.sides = {r: "right" if x < w / 2 else "left"}
+        assert "LR06" in found(made, lambda d: None)
+        b.sides = {r: "left" if x < w / 3 else "right" if x > 2 * w / 3 else "top"}
+    finally:
+        b.sides = {}
 
 
 def test_sensor_beside_a_heat_source(made):
@@ -417,3 +485,28 @@ def test_moves_leave_a_legal_board_or_none(bench):
         assert (bench.state.rank < before) == kept
     assert legal >= 2, "\n".join(f"{s.what}: {s.note}" for s in bench.steps)
     bench.measure()
+
+
+def test_a_sensor_takes_its_capacitor_and_ways_out_along(tmp_path):
+    """SHT40 pads lie beside a no-copper area and have locked tracks out of it. Moving the part must not be refused for that."""
+    at = faults.base("gateway")
+    b = electrical(at)
+    ref = next(r for r, c in b.chips.items() if c.key == "SHT40")
+    from aipcb.design.rules import match_caps
+    cap = next(q for q, chip, *_ in match_caps(b)[0] if chip == ref)
+    fps = {ref: b.circuit.component(ref).footprint}
+    zone = geometry.load(fps[ref]).keepout[0]
+    w = object.__new__(tune.Workbench)
+    pads = [pad(b.net(ref, p.num), 20 + p.x, 15 + p.y, size=0.3) | {"ref": ref, "num": p.num} for p in geometry.load(fps[ref]).pads]
+    keep = {"layers": ["F.Cu"], "poly": [[20 + zone[0], 15 + zone[1]], [20 + zone[2], 15 + zone[1]], [20 + zone[2], 15 + zone[3]], [20 + zone[0], 15 + zone[3]]]}
+    d = bare(*pads, keepouts=[keep])
+    d["tracks"] = [{k: v for k, v in o.items() if k != "op"} for o in escapes(d)]
+    d["parts"] = {ref: {"x": 20, "y": 15, "rot": 0}}
+    assert d["tracks"] and all(t["locked"] for t in d["tracks"])
+    w.b = type("B", (), {"circuit": type("C", (), {"components": [b.circuit.component(ref)], "nets": b.circuit.nets})(), "chips": b.chips})()
+    w.width, w.height, w.state = 40, 30, tune.State(d, [], {"cost": 0})
+    ops, why = w.relocate(ref, 30, 8, 90)
+    assert ops, why
+    new = [o for o in ops if o["op"] == "track" and o.get("locked")]
+    assert len(new) == len(d["tracks"]) and sum(o["op"] == "delete_track" for o in ops) >= len(d["tracks"])
+    assert all(math.dist(o["a"], (30, 8)) < 2 for o in new) and cap

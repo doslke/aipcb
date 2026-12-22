@@ -17,7 +17,6 @@ from aipcb.design.rules import check
 from aipcb.llm.client import Client, Config
 from aipcb.review import review as rv
 
-BASE = "sensor_node"
 
 
 def add_part(b, letter: str, value: float, one: str, two: str) -> str:
@@ -38,13 +37,13 @@ def add_part(b, letter: str, value: float, one: str, two: str) -> str:
 
 
 def led_on_clock(b) -> str:
-    ref = by_role(b, BASE, "status.r")
+    ref = by_role(b, "sensor_node", "status.r")
     move(b, f"{ref}.1", b.net("U4", "SCL"))
     return ref
 
 
 def plant(b) -> list[tuple[str, str]]:
-    """Adds the faults. Returns (added part, what is wrong)."""
+    """The first set. The net-by-net review was written with faults like these in mind. Returns (part to name, what is wrong)."""
     dp = b.net("U3", "IO19")
     return [
         (add_part(b, "C", 100e-9, dp, GND), "100 nF from USB D+ to ground: USB cannot work"),
@@ -54,23 +53,53 @@ def plant(b) -> list[tuple[str, str]]:
     ]
 
 
+def series(b, pin: str, ohm: float) -> str:
+    """Put a resistor between a pin and the rest of its net."""
+    ref, _, name = pin.partition(".")
+    net = next(n for n in b.circuit.nets if n.name == b.net(ref, name))
+    nodes = set(b.circuit.resolve(pin))
+    net.pins = [p for p in net.pins if not set(b.circuit.resolve(p)) & nodes]
+    b.circuit.no_connects.append(pin)
+    return add_part(b, "R", ohm, net.name, pin)
+
+
+def held_out(b) -> list[tuple[str, str]]:
+    """Other kinds of fault on another board, chosen after the review was finished. Do not tune the review on these."""
+    alert = f"{by_role(b, 'dc_logger', 'temp_a.main')}.ALERT"
+    b.circuit.no_connects.remove(alert)
+    next(n for n in b.circuit.nets if n.name == "+3V3").pins.append(alert)
+    debug = by_role(b, "dc_logger", "swd.conn")
+    move(b, f"{debug}.Pin_1", "VIN")
+    return [
+        (alert.partition(".")[0], "open-drain ALERT output tied straight to 3.3 V: a short whenever it is active"),
+        (series(b, "U2.PA9", 1e6), "1 M in series with the serial output: the edge takes tens of microseconds, 115200 baud fails"),
+        (add_part(b, "R", 10.0, b.net("U2", "PA14"), "+3V3"), "10 ohm from the debug clock to 3.3 V: a debugger cannot pull it low"),
+        (debug, "debug header supplies 14 V where the debugger expects its 3.3 V reference"),
+    ]
+
+
+SETS = {"first": ("sensor_node", plant), "held-out": ("dc_logger", held_out)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--set", choices=SETS, default="first")
     ap.add_argument("--live", type=float, metavar="CNY")
     a = ap.parse_args()
-    b = board(BASE)
-    planted = plant(b)
+    name, do = SETS[a.set]
+    b = board(name)
+    planted = do(b)
     b.refresh()
     text = rv.design_text(b)
     for ref, _ in planted:  # without the refresh the models once reviewed a board that had no faults
-        assert sum(ref in {r for r, _ in nodes} for nodes in b.nets.values()) == 2 and f"{ref}./1" in text, f"{ref} is not in the design the models see"
+        assert sum(ref in {r for r, _ in nodes} for nodes in b.nets.values()) >= 2 and f"- {ref}: " in text, f"{ref} is not in the design the models see"
     noticed = [f for f in check(b) if f.severity == "error"]
     print("rules notice:", [f"{f.rule} {f.message}" for f in noticed] or "none of them")
     for ref, what in planted:
         print(f"  planted {ref}: {what}")
     if a.live is None:
         return
-    folder = Path("runs/review_sense")
+    folder = Path("runs/review_sense") / a.set
     folder.mkdir(parents=True, exist_ok=True)
     client = Client(Config(limit_cny=a.live, log=folder / "model_calls.jsonl"))
     r = rv.review(client, b, rv.TOPICS)

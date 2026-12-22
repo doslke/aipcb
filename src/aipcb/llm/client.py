@@ -138,7 +138,7 @@ class Client:
         if self.cfg.mode == "replay":
             raise LLMError(f"{task}: no recorded answer for this question, and asking is switched off")
         size = sum(len(m["content"]) if isinstance(m["content"], str) else sum(len(p.get("text", "")) or 4000 for p in m["content"]) for m in messages)
-        expect = self.price(model, size, 12000)  # about one token per character, plus a long answer
+        expect = self.price(model, int(size * 0.6), 12000)  # measured: 0.3 to 0.5 tokens per character; answers up to 16000
         with self.turn:  # several calls run side by side; each must allow for what the others may still cost
             while self.spent + self.held + expect > self.cfg.limit_cny:
                 if self.held <= 1e-9:
@@ -176,6 +176,8 @@ class Client:
         except openai.AuthenticationError:
             raise LLMError("the service refused the API key") from None
         except openai.APIStatusError as e:
+            if "overdue-payment" in str(e.message) or "Arrearage" in str(e.message):
+                raise LLMError("the account has no credit left or a payment is overdue; no model call is possible until that is settled") from None
             raise LLMError(f"{model}: {e.status_code} {_safe(str(e.message), api_key)}") from None
         except openai.APIConnectionError as e:
             raise LLMError(f"cannot reach the service: {_safe(str(e), api_key)}") from None

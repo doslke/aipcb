@@ -21,6 +21,7 @@ LAYOUT_RULES = {
     "LR03": "connectors on the board edge, facing out",
     "LR04": "no copper in antenna and sensor clearance areas",
     "LR05": "sensors away from hot parts",
+    "LR06": "parts on the side of the board that was asked for",
     "LR10": "tracks wide enough for their current",
     "LR11": "small switching loop",
     "LR12": "feedback kept away from the switch node",
@@ -122,6 +123,12 @@ def check(l: Layout) -> list[Finding]:
         d = l.shape(hot).distance(l.shape(sensor))
         if d < 8:
             add("LR05", "error" if d < 3 else "warn", [sensor, hot], [], f"{sensor} is {d:.1f} mm from {hot}, which gets warm; readings will be high", "move the sensor away")
+
+    for r, side in b.sides.items():
+        x, y = l.shape(r).centroid.coords[0]
+        off = {"left": x / l.width, "right": 1 - x / l.width, "top": y / l.height, "bottom": 1 - y / l.height}[side]
+        if off > 0.35:
+            add("LR06", "error" if off > 0.45 else "warn", [r], [], f"{r} was asked to be at the {side} but sits {off:.0%} of the way across", f"move {r} to the {side}")
 
     for net, v in b.volts.items():
         if net == GND or not l.tracks[net]:

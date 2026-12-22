@@ -166,7 +166,7 @@ def layout(at: Attempt, folder: Path, log=lambda s: None, seeds: int = SEEDS, ro
     it = intent.derive(b)
     fps = {c.ref: c.footprint for c in b.circuit.components}
     nets = {n: sorted(v) for n, v in b.nets.items() if n != GND}
-    sides = {r: spec.sides[c.block] for c in b.circuit.components if c.block in spec.sides and (r := c.ref) in it.edge}
+    sides = b.sides
     w, h = (spec.board.width, spec.board.height) if spec.board else board_size(fps, it.edge)
     pool = folder / "candidates"
     shutil.rmtree(pool, ignore_errors=True)

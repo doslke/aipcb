@@ -31,7 +31,7 @@ class Problem:
     footprints: dict[str, str]  # ref -> footprint
     nets: dict[str, list[tuple[str, str]]]  # without ground
     intent: Intent
-    sides: dict[str, str] = field(default_factory=dict)  # edge parts whose side the user fixed
+    sides: dict[str, str] = field(default_factory=dict)  # parts whose side the user fixed
 
 
 class _Part:
@@ -50,7 +50,7 @@ class _Part:
         self.nets, self.near, self.apart = [], [], []
 
 
-W_OVER, W_OUT, W_WIRE, W_NEAR, W_APART = 30.0, 60.0, 0.35, 1.0, 1.2
+W_OVER, W_OUT, W_WIRE, W_NEAR, W_APART, W_SIDE = 30.0, 60.0, 0.35, 1.0, 1.2, 12.0
 
 
 class Placer:
@@ -169,15 +169,25 @@ class Placer:
         d = math.hypot(max(0.0, p[0] - q[2], q[0] - p[2]), max(0.0, p[1] - q[3], q[1] - p[3]))
         return W_APART * max(0.0, want - d)
 
+    def _side(self, i: int) -> float:
+        """How far a part strays from the quarter of the board it was asked to be in."""
+        p = self.parts[i]
+        want = None if p.edge else self.pr.sides.get(p.ref)
+        if not want:
+            return 0.0
+        x0, y0, x1, y1 = self.rects[i][-1]
+        x, y, w, h = (x0 + x1) / 2, (y0 + y1) / 2, self.pr.width, self.pr.height
+        return W_SIDE * max(0.0, {"left": x - w / 4, "right": 0.75 * w - x, "top": y - h / 4, "bottom": 0.75 * h - y}[want])
+
     def _local(self, i: int) -> float:
         p = self.parts[i]
-        return (W_OVER * self._overlap(i) + W_OUT * self._outside(i) + sum(map(self._net, p.nets)) + sum(map(self._near, p.near)) + sum(map(self._apart, p.apart)))
+        return (W_OVER * self._overlap(i) + W_OUT * self._outside(i) + sum(map(self._net, p.nets)) + sum(map(self._near, p.near)) + sum(map(self._apart, p.apart)) + self._side(i))
 
     def total(self) -> float:
         self.rects = [self._rects(i) for i in range(len(self.parts))]
         n = range(len(self.parts))
         return (W_OVER * sum(map(self._overlap, n)) / 2 + W_OUT * sum(map(self._outside, n)) + sum(map(self._net, range(len(self.net_pins))))
-                + sum(map(self._near, range(len(self.near)))) + sum(map(self._apart, range(len(self.apart)))))
+                + sum(map(self._near, range(len(self.near)))) + sum(map(self._apart, range(len(self.apart)))) + sum(map(self._side, n)))
 
     def overlap(self) -> float:
         n = range(len(self.parts))

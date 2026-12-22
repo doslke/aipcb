@@ -23,7 +23,7 @@ from .client import Client, LLMError
 
 # Parameters each block understands: (name, meaning).
 PARAMS: dict[str, dict[str, str]] = {
-    "usb_c_sink": {"i_max": "A drawn from USB, 0.05 to 3 (default 0.5)", "data": "true when the USB data lines are used"},
+    "usb_c_sink": {"i_max": "A drawn from USB, 0.05 to 3 (default 0.5)", "data": "true when the USB data lines are used; the ports dp and dn exist only then. Only the ESP32-C3 has USB here, so leave it false with an STM32"},
     "dc_in": {"vmin": "V, 3 to 24, required", "vmax": "V, 3 to 24, required", "i_max": "A, 0.05 to 2.5 (default 1)", "chip": "reverse protection"},
     "ldo": {"vin_max": "highest input V (default 5.5)", "chip": "regulator"},
     "buck": {"vout": "V, 1 to 6.5, required", "vin_max": "highest input V, 4 to 32, required", "i_max": "A, 0.05 to 3 (default 1)", "chip": "converter"},
@@ -95,6 +95,16 @@ class Side(BaseModel):
     side: Literal["left", "right", "top", "bottom"]
 
 
+KINDS = {"processor": ("mcu",), "sensor": ("sensor",), "regulator": ("ldo", "buck"), "connector": ("connector", "header"), "switch": ("switch",)}
+PARTS = {"resistor": "resistor", "capacitor": "mlcc", "inductor": "inductor", "led": "led"}
+
+
+class KindPrice(BaseModel):
+    what: Literal["processor", "sensor", "regulator", "connector", "switch", "resistor", "capacitor", "inductor", "led"]
+    min: float | None
+    max: float | None
+
+
 class Draft(BaseModel):
     possible: bool = Field(description="false when the request cannot be met with the available blocks and limits")
     reason: str = Field(description="when not possible: what is missing, in the user's language; otherwise empty")
@@ -106,6 +116,7 @@ class Draft(BaseModel):
     price_part_min: float | None = Field(description="lowest price of one component")
     price_part_max: float | None = Field(description="highest price of one component (每个元件, 单个器件, per part)")
     price_bom_max: float | None = Field(description="most the parts of one whole board may cost (每块, 每板, 整板, 物料总价, per board)")
+    price_kinds: list[KindPrice] = Field(description="price limits for one kind of component only, such as 单片机不超过 10 元")
     ambient_max: float
     width: float | None
     height: float | None
@@ -199,7 +210,9 @@ def to_spec(d: Draft, costs: Costs) -> DesignSpec:
     if len(set(names)) != len(names):
         raise DesignError("the same net name is listed twice; merge the entries")
     return DesignSpec(name=re.sub(r"[^A-Za-z0-9_-]", "_", d.name)[:40] or "board", boards=d.boards, costs=costs,
-                      price={"per_part": {"min": d.price_part_min, "max": d.price_part_max}, "bom_max": d.price_bom_max}, ambient_max=d.ambient_max,
+                      price={"per_part": {"min": d.price_part_min, "max": d.price_part_max}, "bom_max": d.price_bom_max,
+                             "by_category": {PARTS[k.what]: {"min": k.min, "max": k.max} for k in d.price_kinds if k.what in PARTS}},
+                      chip_price={c: {"min": k.min, "max": k.max} for k in d.price_kinds for c in KINDS.get(k.what, ())}, ambient_max=d.ambient_max,
                       blocks=blocks, nets={n.name: n.ports for n in d.nets if n.name != "GND"}, loads={x.net: x.amps for x in d.loads},
                       board={"width": d.width, "height": d.height} if d.width and d.height else None, sides={s.block: s.side for s in d.sides})
 
@@ -213,13 +226,22 @@ def check_evidence(d: Draft, request: str) -> list[str]:
     text = _squash(request)
     out = [f"evidence for {q.field}: the request does not contain {q.quote!r}; quote it exactly or move the point to assumptions" for q in d.evidence if _squash(q.quote) not in text]
     quoted = " ".join(q.quote for q in d.evidence)
-    for name, v in (("price_part_min", d.price_part_min), ("price_part_max", d.price_part_max), ("price_bom_max", d.price_bom_max), ("width", d.width), ("height", d.height)):
-        if v is not None and f"{v:g}" not in re.findall(r"\d+(?:\.\d+)?", quoted):
+    for name, v in (("price_part_min", d.price_part_min), ("price_part_max", d.price_part_max), ("price_bom_max", d.price_bom_max), ("width", d.width), ("height", d.height)) + tuple((f"price_kinds.{k.what}", v) for k in d.price_kinds for v in (k.min, k.max)):
+        if v is not None and f"{v:g}" not in re.findall(r"\d+(?:\.\d+)?", quoted) and v not in money(quoted):
             out.append(f"{name} = {v:g} is not backed by a quote containing that number; set it to null if the user did not ask for it")
     return out
 
 
 MONEY = re.compile(r"[¥￥]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:元|块钱|人民币|rmb|cny|yuan)", re.I)
+JIAO = re.compile(r"(\d+(?:\.\d+)?|[一二两三四五六七八九])\s*(?:毛|角)(?:钱)?")
+
+
+def money(text: str) -> list[float]:
+    """Every sum of money in a text, in CNY."""
+    digit = lambda t: float(t) if t[0].isdigit() else "零一二三四五六七八九".index("二" if t == "两" else t)
+    return [float(m[1] or m[2]) for m in MONEY.finditer(text)] + [round(digit(m[1]) / 10, 3) for m in JIAO.finditer(text)]
+
+
 HUMIDITY = re.compile(r"(?<![不无])湿度|温湿|humid", re.I)
 NO_HUMIDITY = re.compile(r"(?:不|无需|without|no )[^，。,.;；]{0,8}(?:湿|humid)", re.I)
 COUNT_WORD = re.compile(r"[一二两三四五六七八九十百千]+\s*(?:块|片|套|张|个板)|dozen|hundred", re.I)
@@ -230,11 +252,10 @@ ONE_PART = re.compile(r"[每单]\s*(?:个|颗|种|只|件)|单价|(?:each|per|si
 def check_coverage(d: Draft, request: str, best: Attempt | None) -> list[str]:
     """Things the user said that must not get lost between the words and the design."""
     out = []
-    limits = {v for v in (d.price_part_min, d.price_part_max, d.price_bom_max) if v is not None}
-    for m in MONEY.finditer(request):
-        v = float(m[1] or m[2])
+    limits = {v for v in (d.price_part_min, d.price_part_max, d.price_bom_max, *(v for k in d.price_kinds for v in (k.min, k.max))) if v is not None}
+    for v in money(request):
         if v not in limits:
-            out.append(f"the request names a price of {v:g} but no price limit holds it. Set price_bom_max (parts of one board), price_part_max or price_part_min. If it means something else that cannot be expressed, set possible to false and say so")
+            out.append(f"the request names a price of {v:g} but no price limit holds it. Set price_bom_max (parts of one board), price_part_max, price_part_min or an entry in price_kinds. If it means something else that cannot be expressed, set possible to false and say so")
     numbers = set(re.findall(r"\d+(?:\.\d+)?", request))
     if d.boards != DEFAULT_BOARDS and str(d.boards) not in numbers and not COUNT_WORD.search(request):
         out.append(f"boards = {d.boards}, but the user named no quantity, so it must stay {DEFAULT_BOARDS}. Ordering more to lower the price per board raises the total bill and is the user's decision: "

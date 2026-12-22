@@ -37,7 +37,7 @@ NONE = dict.fromkeys(A.Params.model_fields)
 
 def draft(**change):
     block = lambda id, module, **p: {"id": id, "module": module, "params": NONE | p, "why": "x"}
-    d = {"possible": True, "reason": "", "questions": [], "assumptions": ["温度传感器用 I2C"], "name": "thermo", "boards": 50, "price_part_min": None, "price_part_max": None, "price_bom_max": 40,
+    d = {"possible": True, "reason": "", "questions": [], "assumptions": ["温度传感器用 I2C"], "name": "thermo", "boards": 50, "price_part_min": None, "price_part_max": None, "price_bom_max": 40, "price_kinds": [],
          "evidence": [{"field": "price.bom_max", "quote": "每块物料不超过 40 元"}, {"field": "boards", "quote": "做 50 块"}], "ambient_max": 45, "width": None, "height": None, "sides": [], "loads": [],
          "blocks": [block("usb", "usb_c_sink", i_max=0.2), block("reg", "ldo"), block("mcu", "stm32_min", chip="STM32G030F6"), block("sense", "i2c_sensor", chip="TMP102", pullups=True, humidity=False),
                     block("lamp", "led", color="Red"), block("swd", "header", pins=["VREF", "SWDIO", "SWCLK", "GND"])],
@@ -233,6 +233,52 @@ def test_a_bad_quote_is_struck_out_but_the_finding_goes_on(serve, paper):
     assert "struck out" in sent[0] and "do not rely" in sent[0]
 
 
+def test_one_fault_seen_twice_is_checked_once(serve, paper):
+    asked = []
+
+    def answers(r):
+        if task(r) == "review":
+            return {"findings": [claim(title="a", refs=["U1", "C1"]), claim(title="b", refs=["C1", "U2"]), claim(title="minor first", refs=["C2"], severity="minor"),
+                                 claim(title="serious second", refs=["C2"]), claim(title="other", refs=["C3"])]}
+        asked.append(re.search(r'"title": "(.*?)"', r["messages"][1]["content"])[1])
+        return {"verdict": "refuted" if asked[-1] == "other" else "confirmed", "reasoning": "r", "decisive_test": ""}
+    _, c = serve(answers)
+    r = R.review(c, faults.board("usb_meter"), {"power": "p"})
+    assert {i.claim.title: i.status for i in r.items} == {"a": "confirmed", "b": "repeated", "serious second": "confirmed", "minor first": "repeated", "other": "rejected"}
+    assert sorted(asked) == ["a", "other", "serious second"]
+
+
+def test_pins_that_share_a_pad_answer_to_either_name(serve):
+    d = nets(draft(), SWCLK=["mcu.PA14", "swd.SWCLK"], SDA=["mcu.PB7", "sense.sda"])
+    at, best = A.judge(A.to_spec(A.Draft.model_validate(d), Costs(usd_cny=6.7)))
+    assert best and best.ok
+    d = nets(draft(), SCL=["mcu.PB3", "sense.scl"], LAMP=["mcu.PB6", "lamp.a"])  # two names of one pad on two nets
+    at, best = A.judge(A.to_spec(A.Draft.model_validate(d), Costs(usd_cny=6.7)))
+    assert best is None and "is on both" in at[0].problem
+
+
+def test_small_change_counts_as_money():
+    assert A.money("电阻每个不超过 2 毛钱，电容五角以内，整板 45 元") == [45, 0.2, 0.5]
+    cap = [{"what": "resistor", "min": None, "max": 0.2}]
+    d = A.Draft.model_validate(draft(price_kinds=cap, evidence=draft()["evidence"] + [{"field": "p", "quote": "2 毛钱"}]))
+    ask = REQUEST + "电阻每个不超过 2 毛钱"
+    assert not A.check_coverage(d, ask, None) and not A.check_evidence(d, ask)
+    assert "names a price of 0.2" in A.check_coverage(A.Draft.model_validate(draft()), ask, None)[0]
+
+
+def test_price_limit_for_one_kind_of_part():
+    ask = REQUEST + "单片机不超过 5 元"
+    d = A.Draft.model_validate(draft())
+    assert "names a price of 5" in A.check_coverage(d, ask, None)[0]
+    d = A.Draft.model_validate(draft(price_kinds=[{"what": "processor", "min": None, "max": 5}, {"what": "resistor", "min": None, "max": 1}],
+                                     evidence=[{"field": "p", "quote": "单片机不超过 5 元"}, {"field": "p", "quote": "不超过 40 元"}, {"field": "b", "quote": "做 50 块"}]))
+    assert not A.check_coverage(d, ask, None) and any("resistor = 1 is not backed" in x for x in A.check_evidence(d, ask))
+    spec = A.to_spec(d, Costs(usd_cny=6.7))
+    assert spec.chip_price["mcu"].max == 5 and spec.price.by_category["resistor"].max == 1
+    at, best = A.judge(spec)
+    assert best is None and "slot price" in at[0].problem
+
+
 def test_refuted_and_minor_findings_do_not_block(serve, paper):
     verdicts = {"a": "refuted", "b": "confirmed", "c": "uncertain"}
 
@@ -286,6 +332,13 @@ def test_every_net_must_be_answered(serve, paper):
     _, c = serve(lambda r: {"nets": [], "findings": []})
     r = R.review(c, faults.board("sensor_node"), {"nets": "n"})
     assert not r.complete and "no answer for" in r.problems[0]
+
+
+def test_missing_second_opinion_makes_the_review_incomplete(serve, paper):
+    # The account ran out of credit between the two questions, and the review was taken as finished.
+    _, c = serve(lambda r: {"findings": [claim()]} if task(r) == "review" else (400, "Access denied, see error-code#overdue-payment"))
+    r = R.review(c, faults.board("usb_meter"), {"power": "p"})
+    assert not r.complete and "no credit left" in r.problems[0] and r.items[0].status == "unproven"
 
 
 def test_reviewer_is_not_told_the_reasons():

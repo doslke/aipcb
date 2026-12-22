@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Callable
 
 from .. import symbols
@@ -53,10 +54,15 @@ class Board:
     pin_roles: dict[tuple[str, str], str]
     volts: dict[str, V] = field(default_factory=dict)
     unresolved: list[str] = field(default_factory=list)
+    sides: dict[str, str] = field(default_factory=dict)  # part -> board side the user asked for
 
     @classmethod
     def of(cls, a: Assembly, circuit: Circuit, parts: dict[str, Part]) -> "Board":
         b = cls(circuit, parts, dict(a.chips), dict(a.kinds), {n: replace(s) for n, s in a.sources.items()}, dict(a.spec.loads), a.spec.ambient_max, a.spec.i2c_hz, dict(a.pin_roles))
+        for block, side in a.spec.sides.items():
+            mine = [c.ref for c in circuit.components if c.block == block]
+            lead = [r for r in mine if r in b.chips and b.chips[r].kind not in ("esd", "fet")] or [r for r in mine if b.kinds.get(r) == "led"] or mine
+            b.sides[lead[0]] = side
         b.refresh()
         return b
 
@@ -634,6 +640,50 @@ def clamp(b: Board):
         for q in tvs:
             if b.val(q, "vrwm") < s.vmax * 0.9:
                 out.append(_err("ER31", [q], [n], f"{q} starts to conduct at {b.val(q, 'vrwm'):g} V but {s.what} can be {s.vmax:g} V", "use a higher stand-off voltage"))
+    return out
+
+
+CABLE_L, CABLE_R = 1e-6, 0.2  # about one metre of supply cable with its contacts
+BIAS = 0.6  # what a small X5R or X7R capacitor keeps at its working voltage, on the low side
+
+
+@lru_cache
+def plug_in_peak(volt: float, c: float, dampers: tuple[tuple[float, float], ...]) -> float:
+    """Highest voltage on c when a live cable is plugged in. dampers: (farad, ohm) branches beside it."""
+    dt = 2 * math.pi * math.sqrt(CABLE_L * c) / 400
+    i = v = top = 0.0
+    held = [0.0] * len(dampers)
+    for _ in range(1600):
+        flow = [(v - h) / r for h, (_, r) in zip(held, dampers)]
+        i += dt * (volt - i * CABLE_R - v) / CABLE_L
+        v += dt * (i - sum(flow)) / c
+        held = [h + dt * f / f_ for h, f, (f_, _) in zip(held, flow, dampers)]
+        top = max(top, v)
+    return top
+
+
+@rule("ER35", "voltage when a live cable is plugged in")
+def plug_in(b: Board):
+    """Cable inductance and a ceramic capacitor ring to almost twice the supply. A surge clamp conducts too late to help."""
+    out = []
+    for n, s in b.sources.items():
+        path = _behind(b, n)
+        direct, damp = 0.0, []
+        for m in sorted(path):
+            direct += sum(b.val(q, "capacitance") for q in b.on(m, "mlcc") if b.across(q, m) == GND)
+            damp += [(b.val(q, "capacitance"), max(b.val(q, "esr") or 0.1, 0.05)) for q in b.on(m, "tantalum") if b.across(q, m) == GND]
+            for r in b.on(m, "resistor"):  # a resistor in series with a capacitor to ground
+                far, ohm = b.across(r, m), b.val(r, "resistance")
+                if far and far != GND and far not in b.volts and 0.05 <= ohm <= 10:
+                    damp += [(b.val(q, "capacitance") * BIAS, ohm) for q in b.on(far, "mlcc") if b.across(q, far) == GND]
+        if not direct:
+            continue
+        peak = max(plug_in_peak(s.vmax, direct * k, tuple(damp)) for k in (1.0, BIAS))
+        for r, c in b.chips.items():
+            for pin, limit in c.abs_max.items():
+                if b.net(r, pin) in path and peak > limit >= s.vmax:
+                    out.append(_err("ER35", [r], [b.net(r, pin)], f"plugging in a live {s.what} cable can push {r} pin {pin} to about {peak:.1f} V, its limit is {limit:g} V "
+                                    f"(1 m of cable, {fmt(direct, 'F')} of ceramic capacitor)", "add a capacitor of several times that size in series with about 1 ohm"))
     return out
 
 

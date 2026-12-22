@@ -17,6 +17,12 @@ class Module:
     choices: tuple[str, ...] = field(default=())
 
 
+def _damper(b: Block, farad: float, volt: float) -> None:
+    """Stops the supply from ringing when a live cable is plugged in: the surge clamp alone lets it go too high."""
+    b.r("rdamp", "out", "damp", 1.0, power="100mW")
+    b.cap("cdamp", "damp", farad, volt)
+
+
 def usb_c_sink(b: Block) -> None:
     """USB-C as a 5 V supply, optionally with USB 2.0 data."""
     i = b.param("i_max", 0.5, 0.05, 3.0)
@@ -32,6 +38,7 @@ def usb_c_sink(b: Block) -> None:
     b.source("vbus", 4.5, 5.5, 3.0 if i > 1.5 else 1.5 if i > 0.5 else 0.5, "USB-C VBUS")
     b.two_pin("fuse", "F", "Device:Fuse", "ptc", "vbus", "out", [("hold", ">=", round(i * 1.3, 3)), ("vmax", ">=", 6), ("trip", "<=", round(i * 5, 3))])
     b.two_pin("tvs", "D", "Device:D_Zener", "tvs", "out", GND, [("vrwm", ">=", 5), ("vrwm", "<=", 6), ("polarity", "in", ["Unidirectional"])])
+    _damper(b, 10e-6, 5.5)  # USB allows 10 uF on VBUS; at 5 V this and the input capacitor keep about 7 uF between them
     b.port("out")
     if data:
         b.chip("USBLC6-2", "esd")
@@ -67,6 +74,7 @@ def dc_in(b: Block) -> None:
         b.two_pin("diode", "D", "Device:D_Schottky", "schottky", "out", "fused", [("vr", ">=", 1.5 * vmax), ("current", ">=", round(1.5 * i, 3)), ("vf", "<=", 0.6)])
     b.two_pin("tvs", "D", "Device:D_Zener", "tvs", "out", GND, [("vrwm", ">=", vmax), ("vrwm", "<=", round(vmax * 1.3 + 1, 2)), ("polarity", "in", ["Unidirectional"])],
               ["SMA(DO-214AC)", "DO-214AC(SMA)", "SMA", "SMB(DO-214AA)", "DO-214AA(SMB)", "SMB"])
+    _damper(b, 10e-6, vmax)
     b.port("out")
 
 
